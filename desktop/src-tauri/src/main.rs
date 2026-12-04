@@ -10,11 +10,13 @@ mod service;
 // External navigation stays limited to the links visible in the approved UI.
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
-    const LINKS: [&str; 4] = [
+    const LINKS: [&str; 6] = [
         "https://github.com/IamNewHands",
         "https://github.com/IamNewHands/openOfficeTab",
         "https://github.com/IamNewHands/openOfficeTab/releases",
         "https://github.com/IamNewHands/openOfficeTab/issues",
+        "https://github.com/IamNewHands/openOfficeTab/issues/new/choose",
+        "https://github.com/xlennart",
     ];
     if !LINKS.contains(&url.as_str()) {
         return Err("This destination is not allowed.".into());

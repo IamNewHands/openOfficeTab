@@ -24,9 +24,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-office-x86-
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-office-x86-vm.ps1 -Action Run -JobId $job -DeliveryDirectory delivery/beta-0.2.3-beta.2
 ```
 
-预检核对 VMware Tools、已解锁的交互桌面、session、DPI、现有 Office/管理中心进程及睡眠策略。开机遇到 Windows 更新时保存启动画面并停止测试，等待更新自然完成；登录或解锁由用户手动完成。Tools 成功、API 能连接或旧结果文件均不算 Office 验收。不能强制重置虚拟机。
+预检核对 VMware Tools、已解锁的交互桌面、session、DPI、现有 Office/管理中心进程及睡眠策略。开机遇到 Windows 更新时保存启动画面并停止测试，等待更新自然完成；已获授权时可从本机 DPAPI 记录定向登录或解锁固定测试虚拟机；不得启用明文自动登录，成功后重新预检。Tools 成功、API 能连接或旧结果文件均不算 Office 验收。不能强制重置虚拟机。
 
 Run 会验证 EXE、ZIP、QA 包及两种 DLL 哈希，按实际 Office PE 位数选择 x86，验证统一安装、三宿主生命周期、真实保存及进程退出后的 XML 内容、中英文及自动语言、管理中心入口与退出，以及修复、保留设置卸载和重装。运行由固定执行器串行处理并持有互斥锁；唤醒请求覆盖整个任务，在 finally 中释放，不改写电源计划。
+
+开发分支另串行运行 `tests/mixed-office-runtime.ps1 -Architecture x86` 与 `tests/powerpoint-live-rename-runtime.ps1 -Architecture x86`，分别检查三宿主混合组、共享宽度、整组窗口行为，以及普通/Strict PPTX 的原生重命名弹窗、原窗口保留、退出后内容和格式。对应脚本随 QA 包传入；阶段未运行或被预检阻塞时，不计为通过。
+
+专项复测使用 `-Suite mixed-office`，仅在统一 EXE 与 DLL 哈希相同时联合复用已通过的常规生命周期证据，原失败轮保留。`-Action Inspect -JobId <当前任务>` 只回收运行中客机的原生/UIA 状态，不启动已关机虚拟机；输出仍属于私有证据。
 
 宿主机负责同一 x64 管理中心的完整 UI/尺寸矩阵。客机入口检查排除 Tauri 的隐藏调整窗口，不冒充完整界面回归；COM/原生消息测试不证明人工鼠标拖动手感，未保存取消事件也不代表每个保存对话框按钮。
 
@@ -55,7 +59,7 @@ Run 通过后自动取回证据、清理本轮客机目录并正常关机；使�
 | 现象 | 处理 |
 | --- | --- |
 | 构建清理后找不到旧凭据 | 使用用户开发目录的持久加密记录，预检先验证；不在 `build/credentials` 寻找长期入口。 |
-| Windows 更新或登录界面 | 阻塞 GUI 测试；等待更新、用户登录后重新 Preflight，不盲发按键。 |
+| Windows 更新或登录界面 | 阻塞 GUI 测试；等待更新；按授权定向登录后重新 Preflight，不盲发按键。 |
 | ZIP 没有保留空目录 | 执行器解压后明确创建 `package/artifacts`。 |
 | VMware 拒绝覆盖已有文件 | 固定执行器先核对归属和哈希；任务输入仅替换本轮路径，下载使用唯一临时文件再原子替换。 |
 | 文件不存在返回非零退出码 | 将明确的不存在视为预检状态，区分真实传输失败；同一接口失败最多两次。 |
@@ -74,9 +78,13 @@ Run `scripts/set-office-vm-credential.ps1` once from the real desktop user's Pow
 
 Build/package both Office architectures first. Use the commands above with a unique jobId; Preflight and its following Run may share an ID, but retests need a fresh one after runtime evidence exists.
 
-Preflight checks VMware Tools, the unlocked interactive desktop, session, DPI, existing Office/center processes and sleep policy. A Windows-update screen blocks testing until completion; the user must log in/unlock manually. Tools connectivity and old result files are not Office acceptance. Never force-reset the VM.
+Preflight checks VMware Tools, the unlocked interactive desktop, session, DPI, existing Office/center processes and sleep policy. A Windows-update screen blocks testing until completion; when authorized, use the local DPAPI record for targeted login/unlock of the fixed test VM, then rerun Preflight. Never enable plaintext automatic login. Tools connectivity and old result files are not Office acceptance. Never force-reset the VM.
 
 Run binds hashes for the unified EXE, ZIP, QA overlay and both DLLs, checks actual Office PE architecture, and covers unified installation, all three Office hosts, lifecycle, native save plus post-exit XML verification, Chinese/English/Follow Windows, center entry/exit, repair, settings-preserving uninstall and reinstall. A mutex serializes guest jobs. A job-scoped wake request is released in finally without changing the power plan.
+
+The development branch also serially runs `tests/mixed-office-runtime.ps1 -Architecture x86` and `tests/powerpoint-live-rename-runtime.ps1 -Architecture x86`. They check three-host mixed groups, shared widths and group window behavior, plus native regular/Strict PPTX rename dialogs, retained editing windows, and post-exit content/format. Both scripts travel in the QA overlay. Unrun or preflight-blocked stages do not count as passed.
+
+Use `-Suite mixed-office` for focused retests only with identical unified EXE/DLL hashes and matching passed lifecycle evidence; retain original failed runs. `-Action Inspect -JobId <current-job>` collects native/UIA state from a running guest without starting a stopped VM. Its output remains private evidence.
 
 Run the full shared x64 center UI/size matrix on the host. Guest center entry checks exclude Tauri's hidden resize window. API/native-message tests do not establish physical drag smoothness or every save-dialog button.
 

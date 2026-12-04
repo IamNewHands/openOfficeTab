@@ -1,5 +1,53 @@
 # 更新记录
 
+## 0.3.0 · 2026-12-03
+
+- 发布 0.3.0 正式版，纳入 Beta 系列的窗口内混合组（实验）、设置引导、精简菜单、功能区本地图标及多行密集标签。
+- 默认最多四行，可选2–6行或单行滚动，保留单标签手动宽度；修复 Beta.4 英文文档列表短提示。
+- Stable 0.3.0 includes the Beta-series in-window mixed groups (experimental), setup guide, streamlined menus, local Ribbon icons and dense multirow tabs.
+- Four rows by default, configurable from two to six or single-row scrolling, with manual per-tab widths retained. Includes the English document-list tooltip fixed after Beta.4.
+- [发布说明 / Release notes](docs/release-notes-v0.3.0.md) · [验证 / Validation](docs/validation-v0.3.0.md)
+
+## 0.3.0-beta.4 · 2026-12-01
+
+- 兼容 Excel 重建窗格容器，重新请求多行高度。 / Handle rebuilt Excel pane containers and reapply multi-row height.
+- 密集标签自动压缩与多行换行，默认最多 4 行，可选 2–6 行或单行滚动。
+- 按钮移至末行，其余行用满宽度；保留单标签手动调宽优先级。
+- 管理中心、设置引导和原生宽度窗口提供换行选择，单行溢出增加滚轮提示。
+- Dense compression and automatic wrapping, with a default four-row limit, configurable from two to six or single-row scrolling.
+- Final-row action controls, full-width upper rows, and prioritized per-tab manual resizing.
+- Wrapping preferences in the center, setup guide and native width dialog; mouse-wheel hint for single-row overflow.
+
+
+## 0.3.0-beta.3 · 2026-11-30
+
+- 修订功能区无效图标引用，为单任务栏、混合组、恢复排列及恢复按钮提供本地图片，补回图标并保留原命令。
+- Replace the incompatible Ribbon reference with local pictures for grouping and recovery commands, restoring icons while preserving actions.
+- 增加功能区 XML、稳定命令编号及图片回调回归；改善开发自动化的退出和失败清理，不将其泛化为所有后台残留问题已解决。
+- Add Ribbon XML, stable-command and picture-callback checks, and improve development automation shutdown/cleanup without claiming every background-process cause is resolved.
+- 验证环境、覆盖边界及发行身份见[本版记录](docs/validation-v0.3.0-beta.3.md)。默认正式版仍为 0.2.3。
+- See the [validation record](docs/validation-v0.3.0-beta.3.md) for environments, limits and release identity. Stable remains 0.2.3.
+
+## 0.3.0-beta.2 · 2026-11-29
+
+- 新装及管理中心提供设置引导。可以预览窗口分组、标签栏位置、外观和关闭习惯。
+- A setup guide previews window grouping, tab placement, appearance and closing behavior.
+- 移除引发部分 Office 功能区错误的图标引用。安装失败显示环节，提供脱敏诊断导出和 GitHub 反馈入口。
+- Remove the incompatible ribbon icon reference. Setup failures identify the stage and offer redacted diagnostic export and a GitHub feedback link.
+
+## 0.3.0-beta.1 · 2026-11-17
+
+- 实验性窗口内混合 Word、Excel、PowerPoint 标签组，整组合并、共享单标签宽度及可恢复的单窗口/任务栏呈现。
+- Experimental in-window mixed Word/Excel/PowerPoint groups, whole-group merges, shared tab widths and recoverable single-window/taskbar presentation.
+- 整组最小化、还原、最大化及移动；关闭当前文档保留剩余组。混合组入口加入功能区和管理中心。
+- Group minimize/restore/maximize/move, surviving membership after current-document close, and grouping entries in the Ribbon and management center.
+- 本机 Office 应用图标统一对齐与底座，菜单线条抗锯齿，“…”集中常用入口并保留完整设置子菜单。
+- Aligned local Office icons with consistent badges, antialiased menu strokes, and a compact menu retaining a full preferences submenu.
+- 合入 @lmdbot 的 PR #6，普通/Strict PPTX 安全改名保持文稿打开；其他格式保留原有安全流程。
+- Merge @lmdbot's PR #6: safe regular/Strict PPTX rename while keeping presentations open; other formats retain their existing safe flow.
+- Beta 独立签名清单与双架构交付，不更改正式 latest，OSS 始终最后兜底。验证范围见 [本版记录](docs/validation-v0.3.0-beta.1.md)。
+- Separate signed Beta feed and dual-architecture delivery; stable latest is unchanged and OSS remains last. See [version validation](docs/validation-v0.3.0-beta.1.md).
+
 ## 0.2.3 · 2026-11-12
 
 - 统一明暗主题原生菜单、级联、宽度/颜色/关闭对话框及窗口按钮。

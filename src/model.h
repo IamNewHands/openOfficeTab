@@ -4,6 +4,8 @@
 #include "storage.h"
 #include "localization.h"
 #include "rename.h"
+#include "mixed-office.h"
+#include "mixed-office.h"
 enum class Host {Word,Excel,PowerPoint};
 struct View {
     unsigned long long id=0;
@@ -17,6 +19,12 @@ struct View {
     WINDOWPLACEMENT original{sizeof(WINDOWPLACEMENT)},applied{sizeof(WINDOWPLACEMENT)};
     RECT originalBounds{},appliedBounds{};
     bool moved=false,taskbarRemoved=false;
+    bool remote=false,mixedWasIndependent=false;
+    unsigned mixedPreviousGroup=0;
+    unsigned long long mixedGroup=0;
+    unsigned mixedOriginalGroup=0;
+    bool mixedOriginalIndependent=false;
+    int tabHost=-1;
 };
 class PaneChrome;
 class RootObserver;
@@ -30,6 +38,8 @@ struct Settings {
     int themeMode=0,frameCloseAction=0,language=0; // language: Windows / Chinese / English
     int position=1; // msoCTPDockPositionTop
     int tabWidth=120,widthMode=2; // DIP; fixed, title, shrink
+    bool wrapTabs=true;
+    int maxTabRows=4; // Automatic wrapping is bounded to preserve the document area.
     int accentPosition=1,barStyle=1; // 0 bottom / 1 top / 2 none; 0 panel / 1 blended
     COLORREF barColor=RGB(240,240,240);
     bool customBarColor=false;
@@ -53,6 +63,7 @@ public:
     std::vector<std::wstring> pendingRecent;
     std::vector<std::shared_ptr<View>> views;
     std::vector<Pane> panes;
+    std::unique_ptr<mixedoffice::Client> mixed;
     unsigned long long nextId=1,activeId=0,groupActiveId=0;
     unsigned nextGroupId=2,newDocumentGroup=1;
     std::map<unsigned,unsigned long long> groupActives;
@@ -81,6 +92,8 @@ public:
     long long queuedLayoutId=0,queuedLayoutTrace=0;
     diagnostic::Gate layoutDiagnosticGate,snapshotDiagnosticGate;
     std::map<HWND,std::shared_ptr<WindowMask>> windowMasks;
+    std::map<HWND,std::shared_ptr<WindowMask>> mixedMasks;
+    void mixedPresentation(HWND root,bool conceal);void restoreMixedPresentation();
     HWND maskSource=nullptr;
     ULONGLONG maskActivity=0;
     int officeTheme=-1;bool systemDark=false;ULONGLONG lastThemePoll=0;
@@ -96,7 +109,7 @@ public:
     void processCreate();
     void bindFactory(IDispatch* f);
     void event(DISPID id,DISPPARAMS* params);
-    void syncPanes();void redraw();
+    void syncPanes();void redraw();int tabRows(HWND root,int width)const;
     bool inputTraceAvailable()const;
     std::shared_ptr<View> find(unsigned long long id)const;
     unsigned groupForWindow(HWND root)const;

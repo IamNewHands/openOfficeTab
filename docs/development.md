@@ -116,12 +116,24 @@ powershell -NoProfile -File tests/ribbon-runtime.ps1 -HostName PowerPoint
 
 ## Dual-architecture Office delivery
 
+功能区图片回调 `GetImage`（DISPID 52）保留原编号，四个兼容性敏感按钮使用本地透明图片；结构检查、实机入口及覆盖限制见[功能区兼容性记录](ribbon-compatibility.md)。 / `GetImage` (DISPID 52) preserves existing IDs and supplies local transparent pictures for four compatibility-sensitive commands. See the [Ribbon compatibility record](ribbon-compatibility.md) for checks and runtime limits.
+
 See [English implementation and VM acceptance notes](office-x86.en.md) / [32 位 Office 制作与验收说明](office-x86.md). The unified x64 Windows center embeds both DLLs. Test x86 Office in the VMware desktop and x64 Office on the host; see the linked versioned evidence and coverage limits.
 
 ## 标签页右键重命名
 
-右键菜单 `Session::menu` 在保存命令旁提供“重命名文件…”。`features.cpp` 调用 `rename-dialog.h` 的原生模态对话框，输入的是不含扩展名的名称。`Session::renameFile` 在宿主 STA 中按原格式保存编辑并关闭文档，通过 Windows 文件句柄在原目录内原子改名，然后重新打开。重新打开会重置 Office 撤销历史，刷新时恢复标签偏好和位置。
+右键菜单 `Session::menu` 在保存命令旁提供“重命名文件…”。`features.cpp` 调用 `rename-dialog.h` 的原生模态对话框，输入的是不含扩展名的名称。普通和 Strict PowerPoint `.pptx` 通过 `CREATE_NEW` 预留目标，再使用匹配原格式的 `SaveAs` 保持演示文稿打开。插件核对目标身份、格式和保存状态后，才按文件身份及保存时间清理旧路径。Word、Excel 和其他 PowerPoint 格式仍按原格式保存并关闭文档，通过 Windows 文件句柄原子改名，然后重新打开。
 
-仅已保存、可写的单窗口本地或 UNC 文档可用。拒绝非法文件名、仅大小写变化及无法可靠识别格式的 PowerPoint `.pptx`。原子改名禁止覆盖目标，目标在保存或关闭期间出现时保留两份文件。`RenameTransition` 在文档窗口处于前台时暂时显示关闭前的画面，等重开后的窗口重绘再移除。Office 模态提示激活时会撤下覆盖层。
+仅已保存、可写的单窗口本地或 UNC 文档可用。拒绝非法文件名、仅大小写变化及无法可靠识别格式的 PowerPoint `.pptx`。原子改名禁止覆盖目标，目标在保存或关闭期间出现时保留两份文件。对于需要重开的文档，`RenameTransition` 在普通窗口层级显示关闭前画面，Office 模态提示激活时撤下。捕获或 DWM 失败时跳过过渡，重命名继续执行。
 
 `tests/rename-test.cpp` 检查文件名规则和扩展名保留。`tests/rename-session-test.cpp` 使用模拟 Office COM、真实 Win32 文件和 OPC 包，覆盖格式识别、保存或关闭取消、同名冲突、原路径被替换、重开失败和偏好继承。双架构测试入口及实机验收清单见 [重命名验证](rename-validation.md)。
+
+## Multirow tab layout / 多行标签布局
+
+`wrapTabs` defaults to true and `maxTabRows` to four (range two to six). `layout.h` partitions ordered tabs across rows, gives every non-final row the control-button space back, and prioritizes manual widths before compression. Persisted widths remain 80–360 DIP; automatic rendering may reach 32 DIP. The final row owns all three action controls. Reaching the row limit preserves scrolling and the document list.
+
+`wrapTabs` 默认开启，`maxTabRows` 默认 4，范围 2–6。行分配保持标签顺序，非末行使用完整宽度，先保留手动宽度再压缩；持久宽度仍为 80–360 DIP，自动绘制可缩至 32 DIP。三个控件位于末行，超过行数上限后继续支持滚动与文档列表。
+
+Only verified OLE ancestry may adopt a task-pane frame. A small direct `MsoWorkPane` can be Office's temporary parking host. An already tracked frame may survive that transition, but a new frame cannot be adopted from parking geometry alone. Destroying the frame hides the detached display until a valid binding returns. Row height uses the physical Office client width, not the transient parked OLE width.
+
+仅依据已核实的 OLE 祖先链接入窗格。小型直接 `MsoWorkPane` 可能是 Office 临时停放容器；已跟踪的原窗格可以跨过这一状态，新窗格不能仅凭停放容器尺寸接入。窗格销毁时隐藏独立标签显示，直到有效绑定恢复。行高按 Office 物理客户区宽度计算，不能按临时 OLE 宽度计算。

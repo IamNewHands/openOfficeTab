@@ -2,9 +2,17 @@
 
 [简体中文](installation.md)
 
+## 0.3.0
+
+This is the 0.3.0 stable release; Stable and Beta clients can upgrade. Save and exit all Office applications and the center before upgrading. The installer selects x86/x64 payloads by actual Office bitness. Try disposable document copies: **openOfficeTab Ribbon** or tab bar **… → Mixed Office group (experimental)…**, choose a document in another app, then add the third. The center's **Overview** page has the same entry.
+
+The shorter **…** menu places display, appearance, language and close preferences under **Tab settings**. Minimize affects the whole mixed group; maximize, restore and move keep group placement aligned. **Recover tab bar and windows** exits mixed coordination. Regular/Strict PPTX rename keeps the presentation open; other supported formats may close/reopen and reset undo history. See the [mixed-group guide](mixed-office-groups.md) for steps and limits. Mixed groups remain experimental. Choosing Stable or Beta under **About & updates → Update channel** never downgrades the installed version.
+
+Crowded tabs wrap automatically, up to four rows by default. Choose **Tab overflow** and **Maximum rows** in **Appearance and interaction** or the setup guide; two to six rows, single-row scrolling and individual right-edge resizing are available.
+
 Native document tabs for Word, Excel, and PowerPoint. The native add-in supports English and Simplified Chinese. The installer and center share this language setting.
 
-Version 0.2.3 selects native 32-bit or 64-bit Office support automatically on **64-bit Windows**. Both payloads are in the same EXE and ZIP; the center remains x64. See the [architecture and test notes](office-x86.en.md).
+Version 0.3.0 selects native 32-bit or 64-bit Office support automatically on **64-bit Windows**. Both payloads are in the same EXE and ZIP; the center remains x64. See the [architecture and test notes](office-x86.en.md).
 
 ## Install
 
@@ -13,7 +21,7 @@ Version 0.2.3 selects native 32-bit or 64-bit Office support automatically on **
 3. For the ZIP package, extract all files and run `Install.cmd`.
 4. Reopen an Office document. The tab bar appears below the ribbon.
 
-Installation is per user and needs no administrator rights. The installer does not close your documents or change Office security policy. Windows x64 with 32-bit or 64-bit Office is required. 0.2.3 checks cover host Office 16.0.20527.20150 x64 and VMware Office x86 (last verified baseline 16.0.20527.20112; patch version not resampled this round); other builds and display setups have not all been verified. The installer is unsigned; compare the download with `SHA256SUMS.txt`.
+Installation is per user and needs no administrator rights. The installer does not close your documents or change Office security policy. Windows x64 with 32-bit or 64-bit Office is required. The 0.3.0 test environments are host Windows 11 Enterprise 26300 / Office 16.0.20625.20142 x64 and VMware Windows 11 Enterprise Evaluation LTSC 26100 / Office 16.0.20625.20142 x86; other builds and display setups have not all been verified. The installer is unsigned; compare the download with `SHA256SUMS.txt`.
 
 ## Interface language
 
@@ -49,14 +57,20 @@ Version 0.2.2 opens a separate window from **Check for updates**. It shows the n
 
 Use the ribbon management-center entry or Start menu shortcut. Export a JSON report from **Diagnostics & repair → Export diagnostics and logs** and attach it to the original issue with the steps and approximate time. Structured logs exclude document names, paths, content, cell values, accounts and tokens by default; nothing is uploaded automatically. Update checks select available routes automatically, verify signed metadata and installer hashes, and preserve settings. Automatic download/install are opt-in; installation waits until Office exits.
 
+If setup offers **Export redacted diagnostics**, save the JSON from that page and include the setup version and error message in your report. If the completion page reports a problem creating shortcuts or configuring background updates, you can still open the management center from the Office ribbon.
+
+Choose **Start setup guide** after a fresh installation, or open **Overview → Setup guide** in the management center. Existing preferences populate the guide. Changes take effect when confirmed. Use the Office ribbon to select the documents in a mixed group.
+
+Choose **Give feedback on GitHub** in the management center or after a setup failure to open the Issue templates. To include diagnostics, export and review the local JSON file before choosing whether to attach it to a public Issue.
+
 ## Beta update channel
 
-0.2.3-beta.2 contains a candidate fix for background-pane OLE focus stealing and retains diagnostic logging. Reporter validation is still needed. A beta.1 client on the Beta channel can upgrade to beta.2; stable-channel clients are not upgraded to a prerelease.
+Stable 0.3.0 can upgrade 0.2.3 Stable and 0.3.0 Beta clients. Diagnostic logging remains available; non-reproduction is not proof that every intermittent problem is resolved.
 
 From 0.2.3-beta.1, choose **About & updates → Update channel → Stable / Beta**. Stable is the default. Manual and automatic checks share this preference. Switching channels never downgrades. Beta numbers compare numerically; a matching stable version supersedes its Beta. Version 0.2.2 and older remain on stable updates; download the prerelease setup to try Beta initially.
 
 ## Rename and support
 
-For saved local documents, right-click the tab and choose **Rename file…**. Renaming saves and reopens the file, resetting undo history; the dialog warns before confirmation. Read-only files, URL-based paths, multiple windows and unsupported formats are refused. Existing target files are never replaced. Network shares have not been fully validated.
+For saved local documents, right-click the tab and choose **Rename file…**. Regular and Strict PPTX rename keeps the presentation open. Other supported formats save and reopen, resetting undo history; the dialog warns before confirmation. Read-only files, URL-based paths, multiple windows and unsupported formats are refused. Existing target files are never replaced. Network shares have not been fully validated.
 
-In **About & updates**, use **Sponsor on Afdian** to support the project. OSS is the final fallback after existing download routes and keeps signature/hash verification; credentials are never packaged. See [current validation](https://github.com/xlennart/openOfficeTab/blob/main/docs/validation-v0.2.3.md) for actual coverage and limits.
+In **About & updates**, use **Sponsor on Afdian** to support the project. OSS is the final fallback after existing download routes and keeps signature/hash verification; credentials are never packaged. See [current validation](https://github.com/xlennart/openOfficeTab/blob/main/docs/validation-v0.3.0.md) for actual coverage and limits.

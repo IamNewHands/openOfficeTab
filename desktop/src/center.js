@@ -1,11 +1,12 @@
 import {t,setLocale,currentLocale,resolveLanguage,errorText,bindStaticTranslations} from './localization.js';
 import {createIcons,ArrowUpRight,Check,CircleArrowUp,CircleCheck,CodeXml,House,Info,Minus,PackageCheck,SlidersHorizontal,Square,Star,Wrench,X} from 'lucide';
+import {bindGuide} from './guide.js';
 
 const root=document.getElementById('oot-design');
 const $=id=>root.querySelector('#'+id.replace(/^#/,''));
 const invoke=(name,args={})=>window.__TAURI__.core.invoke(name,name==='service'?{...args,request:{...args.request,language:currentLocale()}}:name==='export_diagnostics'?{...args,language:currentLocale()}:args);
 const frame=window.__TAURI__.window.getCurrentWindow();
-const defaults={theme:'auto',style:'open',width:120,widthMode:'shrink',autoHide:false,doubleClose:false};
+const defaults={theme:'auto',style:'open',width:120,widthMode:'shrink',wrapTabs:true,maxTabRows:4,autoHide:false,doubleClose:false};
 const state={route:'installer',host:'Word',active:1,...defaults};
 const files={Word:['项目计划.docx','会议纪要.docx','调研笔记.docx'],Excel:['年度预算.xlsx','采购清单.xlsx','项目统计.xlsx'],PowerPoint:['项目汇报.pptx','研究展示.pptx','团队介绍.pptx']};
 const colors={Word:'#235bb4',Excel:'#107c41',PowerPoint:'#c43b1c'};
@@ -52,26 +53,35 @@ async function operation(action,request={},message=t('正在处理…')){
  if(busy)return null;setBusy(true);toast(message);
  try{return await invoke('service',{action,request});}catch(error){toast(String(error),true);return null;}finally{setBusy(false);}
 }
+const guide=bindGuide($('oot-page-guide'),async changes=>{
+ const result=await operation('appearance',{changes},t('正在保存外观设置…'));
+ if(result)setSnapshot(result,true);
+ return Boolean(result);
+},mixed=>{
+ route('overview');
+ if(mixed)$('oot-mixed-open').focus();
+});
 function route(name){
- if(!['installer','overview','appearance','repair','updates'].includes(name))return;
+ if(!['installer','overview','appearance','repair','updates','guide'].includes(name))return;
  state.route=name;$('oot-installer').hidden=name!=='installer';$('oot-center').hidden=name==='installer';$('oot-caption').textContent=name==='installer'?t('安装与恢复'):t('管理中心');
  refreshCaption();
  placeLanguage();
  root.querySelectorAll('[id^="oot-page-"]').forEach(page=>page.hidden=page.id!=='oot-page-'+name);
  root.querySelectorAll('[data-route]').forEach(button=>{button.setAttribute('aria-pressed',String(button.dataset.route===name));if(button.closest('.o-nav')){if(button.dataset.route===name)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');}});
+ if(name==='guide')guide.open(snapshot?.appearance);
  toast('');if(name==='repair')void diagnostics();
 }
 function renderPreview(){
- const sample=$('oot-sample');sample.dataset.theme=state.theme;sample.dataset.style=state.style;sample.style.setProperty('--p-accent',colors[state.host]);sample.style.setProperty('--p-width',state.width+'px');
+ const sample=$('oot-sample');sample.dataset.theme=state.theme;sample.dataset.style=state.style;sample.dataset.wrap=String(state.wrapTabs);sample.style.setProperty('--p-rows',state.maxTabRows);sample.style.setProperty('--p-accent',colors[state.host]);sample.style.setProperty('--p-width',state.width+'px');
  const names=files[state.host].map(name=>t(name));if(state.active>=names.length)state.active=0;
  const list=$('oot-file-tabs');list.hidden=state.autoHide&&names.length===1;list.replaceChildren();
  names.forEach((name,index)=>{const button=document.createElement('button');button.type='button';button.id='oot-doc-'+index;button.className='o-file-tab cursor-interaction';button.setAttribute('role','tab');button.setAttribute('aria-controls','oot-preview-content');button.setAttribute('aria-selected',String(state.active===index));button.setAttribute('aria-label',name);button.style.flexBasis=(state.widthMode==='title'?Math.max(96,Math.min(220,name.length*8+30)):state.width)+'px';button.textContent=name;button.addEventListener('click',()=>{state.active=index;renderPreview();});list.append(button);});
  $('oot-preview-content').setAttribute('aria-labelledby','oot-doc-'+state.active);$('oot-sample-title').textContent=names[state.active];$('oot-width-value').textContent=state.width+' DIP';
  for(const [attribute,key] of [['preview-host','host'],['theme','theme'],['style','style']])root.querySelectorAll('button[data-'+attribute+']').forEach(button=>button.setAttribute('aria-pressed',String(button.getAttribute('data-'+attribute)===state[key])));
- $('oot-tab-width').value=state.width;$('oot-width-mode').value=state.widthMode;$('oot-auto-hide').checked=state.autoHide;$('oot-double-close').checked=state.doubleClose;
+ $('oot-tab-width').value=state.width;$('oot-width-mode').value=state.widthMode;$('oot-overflow-mode').value=state.wrapTabs?'wrap':'scroll';$('oot-max-rows').value=state.maxTabRows;$('oot-max-rows').disabled=!state.wrapTabs;$('oot-auto-hide').checked=state.autoHide;$('oot-double-close').checked=state.doubleClose;
 }
-function appearanceFromNative(value){return {theme:['auto','light','dark','system'][value.themeMode]||'auto',style:value.barStyle===0?'panel':'open',width:value.tabWidth,widthMode:['fixed','title','shrink'][value.widthMode]||'shrink',autoHide:value.autoHide,doubleClose:value.doubleClose};}
-function nativeAppearance(){return {themeMode:['auto','light','dark','system'].indexOf(state.theme),barStyle:state.style==='panel'?0:1,tabWidth:state.width,widthMode:['fixed','title','shrink'].indexOf(state.widthMode),autoHide:state.autoHide,doubleClose:state.doubleClose};}
+function appearanceFromNative(value){return {theme:['auto','light','dark','system'][value.themeMode]||'auto',style:value.barStyle===0?'panel':'open',width:value.tabWidth,widthMode:['fixed','title','shrink'][value.widthMode]||'shrink',wrapTabs:value.wrapTabs!==false,maxTabRows:value.maxTabRows??4,autoHide:value.autoHide,doubleClose:value.doubleClose};}
+function nativeAppearance(){return {themeMode:['auto','light','dark','system'].indexOf(state.theme),barStyle:state.style==='panel'?0:1,tabWidth:state.width,widthMode:['fixed','title','shrink'].indexOf(state.widthMode),wrapTabs:state.wrapTabs,maxTabRows:state.maxTabRows,autoHide:state.autoHide,doubleClose:state.doubleClose};}
 function renderEnvironment(){
  const running=snapshot?.officeRunning;const compatible=snapshot?.compatible;
  $('oot-env').classList.toggle('blocked',Boolean(snapshot&&(!compatible||running)));
@@ -94,10 +104,11 @@ function setSnapshot(value,loadAppearance=false){
  for(const [key,id] of [['autoCheck','oot-auto-check'],['autoDownload','oot-auto-download'],['autoInstall','oot-auto-install']])$(id).checked=Boolean(value.preferences[key]);
  $('oot-update-channel').value=value.preferences.updateChannel==='beta'?'beta':'stable';
  if(loadAppearance){savedNative={...value.appearance};savedAppearance=appearanceFromNative(value.appearance);Object.assign(state,savedAppearance);renderPreview();}
- renderEnvironment();if(localeChanged){renderPreview();renderUpdateResult();renderToast();if(lastDiagnostics)renderDiagnostics(lastDiagnostics);}
+ renderEnvironment();if(localeChanged){renderPreview();guide.refreshLanguage();renderUpdateResult();renderToast();if(lastDiagnostics)renderDiagnostics(lastDiagnostics);}
  if(installedHosts){$('oot-installed-list').textContent=t('{hosts} 组件已安装',{hosts:installedHosts.join(', ')});$('oot-finish-install').textContent=$('oot-open-center').checked?t('完成并打开管理中心'):t('完成');}
 }
 async function refreshState(){const result=await operation('state',{},t('正在读取状态…'));if(result){setSnapshot(result);toast(t('状态已更新。'));}return result;}
+$('oot-mixed-open').addEventListener('click',async()=>{const result=await operation('mixed-group',{host:$('oot-mixed-host').value});if(result)toast(t(result.opened?'请在 Office 窗口中选择文档。':'请先打开所选 Office 应用的文档，并确认插件已加载。'));});
 async function diagnostics(){
  const report=await operation('diagnostics',{},t('正在检查组件与运行载荷…'));if(!report)return;
  lastDiagnostics=report;renderDiagnostics(report);toast(t('检查完成。'));
@@ -119,17 +130,31 @@ $('oot-language').addEventListener('change',async()=>{
 });
 $('oot-install-button').addEventListener('click',async()=>{
  if(snapshot?.officeRunning){await refreshState();return;}
+ $('oot-install-help').hidden=true;
+ const firstInstall=!snapshot?.installed&&!snapshot?.centerInstalled;
  root.querySelectorAll('.o-step').forEach(step=>step.classList.toggle('active',step.dataset.step==='2'));
  const hosts=[...root.querySelectorAll('[data-install-host]:checked')].map(input=>input.dataset.installHost);
  const result=await operation('install',{hosts,shortcut:$('oot-desktop-shortcut').checked},t('正在安装组件与管理中心，请稍候…'));
  root.querySelectorAll('.o-step').forEach(step=>step.classList.toggle('active',step.dataset.step===(result?'3':'1')));
- if(!result)return;installedHosts=hosts;setSnapshot(result,true);$('oot-install-ready').hidden=true;$('oot-install-done').hidden=false;placeLanguage();$('oot-installed-list').textContent=t('{hosts} 组件已安装',{hosts:hosts.join(', ')});$('oot-finish-install').textContent=$('oot-open-center').checked?t('完成并打开管理中心'):t('完成');toast(t('安装结果已校验。'));
+ if(!result){$('oot-install-help').hidden=false;return;}
+ installedHosts=hosts;
+ setSnapshot(result,true);
+ const warnings=result.integrationWarnings??[];
+ $('oot-start-menu-installed').hidden=warnings.includes('install-start-menu');
+ $('oot-install-warning').hidden=warnings.length===0;
+ $('oot-start-guide').hidden=!firstInstall;
+ $('oot-install-ready').hidden=true;
+ $('oot-install-done').hidden=false;
+ placeLanguage();
+ toast(t('安装结果已校验。'));
 });
 $('oot-finish-install').addEventListener('click',()=>{$('oot-open-center').checked?route('overview'):frame.close();});
 root.querySelectorAll('[data-preview-host]').forEach(button=>button.addEventListener('click',()=>{state.host=button.dataset.previewHost;renderPreview();}));
 for(const [attribute,key] of [['theme','theme'],['style','style']])root.querySelectorAll('button[data-'+attribute+']').forEach(button=>button.addEventListener('click',()=>{state[key]=button.dataset[key];renderPreview();}));
 $('oot-tab-width').addEventListener('input',event=>{state.width=Number(event.target.value);renderPreview();});
 $('oot-width-mode').addEventListener('change',event=>{state.widthMode=event.target.value;renderPreview();});
+$('oot-max-rows').addEventListener('change',event=>{state.maxTabRows=Number(event.target.value);renderPreview();});
+$('oot-overflow-mode').addEventListener('change',event=>{state.wrapTabs=event.target.value==='wrap';renderPreview();});
 $('oot-auto-hide').addEventListener('change',event=>{state.autoHide=event.target.checked;renderPreview();});
 $('oot-double-close').addEventListener('change',event=>state.doubleClose=event.target.checked);
 $('oot-reset-appearance').addEventListener('click',()=>{Object.assign(state,defaults);renderPreview();toast(t('已恢复默认预览，点击“应用设置”后生效。'));});
@@ -140,8 +165,15 @@ $('oot-apply-appearance').addEventListener('click',async()=>{
 });
 $('oot-apply-hosts').addEventListener('click',async()=>{const hosts=[...root.querySelectorAll('[data-enabled-host]:checked')].map(input=>input.dataset.enabledHost);const result=await operation('hosts',{hosts},t('正在保存启用状态…'));if(result){setSnapshot(result);toast(t('已保存，下次启动对应 Office 应用时生效。'));}});
 $('oot-run-diagnostics').addEventListener('click',diagnostics);
-$('oot-export-preview').addEventListener('click',async()=>{if(busy)return;setBusy(true);try{if(await invoke('export_diagnostics'))toast(t('已导出诊断与脱敏操作时间线，可作为 issue 附件。'));}catch(error){toast(String(error),true);}finally{setBusy(false);}});
-$('oot-repair').addEventListener('click',async()=>{const result=await operation('repair',{},t('正在修复组件与管理中心…'));if(result){setSnapshot(result);toast(t('修复结果已校验，请重新打开 Office。'));}});
+async function exportDiagnostics(){
+ if(busy)return;
+ setBusy(true);
+ try{if(await invoke('export_diagnostics'))toast(t('已导出诊断与脱敏操作时间线，可作为 issue 附件。'));}
+ catch(error){toast(String(error),true);}
+ finally{setBusy(false);}
+}
+for(const id of ['oot-export-preview','oot-export-install-error','oot-export-install-warning'])$(id).addEventListener('click',exportDiagnostics);
+$('oot-repair').addEventListener('click',async()=>{const result=await operation('repair',{},t('正在修复组件与管理中心…'));if(result){setSnapshot(result);toast(t(result.integrationWarnings?.length?'安装已完成，部分快捷方式或后台更新未能配置。可导出诊断查看详情。':'修复结果已校验，请重新打开 Office。'));}});
 async function savePreferences(changed){
  if(changed==='updateChannel')updateGeneration++;
  if(changed==='autoCheck'&&!$('oot-auto-check').checked){$('oot-auto-download').checked=false;$('oot-auto-install').checked=false;}

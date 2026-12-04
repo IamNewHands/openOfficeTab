@@ -32,3 +32,6 @@ _scratch/
 /.aoci/
 /aoci.txt
 /aoci.*.txt
+
+# Local website sources, assets and build output are maintained privately.
+/website/

@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('state','language','appearance','hosts','install','repair','diagnostics','preferences','check-update','probe-routes','download-update','apply-update','background-update','uninstall','finish-uninstall')][string]$Action='state',
+    [ValidateSet('state','mixed-group','language','appearance','hosts','install','repair','diagnostics','preferences','check-update','probe-routes','download-update','apply-update','background-update','uninstall','finish-uninstall')][string]$Action='state',
     [switch]$Library,[string]$TestRoot,[int]$WaitForProcess,[string]$ParentStartTicks,[switch]$RemoveSettings,[string]$ResultFile,
     [ValidateSet('auto','zh-CN','en')][string]$Language='auto'
 )
@@ -25,10 +25,10 @@ function Get-OotState {
     $architecture=if($TestRoot){'unknown'}else{[OpenOfficeTab.Desktop.Api]::OfficeArchitecture()}
     $center=if($TestRoot){$null}else{(Get-ItemProperty 'HKCU:\Software\openOfficetab' -ErrorAction SilentlyContinue).CenterPath}
     return [ordered]@{
-        version='0.2.3';installed=@($hosts|Where-Object {$_.registered -and $_.dllExists}).Count -gt 0
+        version='0.3.0';installed=@($hosts|Where-Object {$_.registered -and $_.dllExists}).Count -gt 0
         centerInstalled=[bool]($center -and (Test-Path -LiteralPath $center -PathType Leaf))
         architecture=$architecture;compatible=[Environment]::Is64BitOperatingSystem -and $architecture -in @('x64','x86');officeRunning=if($TestRoot){$false}else{[OpenOfficeTab.Desktop.Api]::OfficeRunning()};hosts=$hosts
-        appearance=[ordered]@{themeMode=(Number 'themeMode' 0);barStyle=(Number 'barStyle' 1);tabWidth=(Number 'tabWidth' 120);widthMode=(Number 'widthMode' 2);autoHide=$native.autoHide -eq '1';doubleClose=$native.doubleClose -eq '1'}
+        appearance=[ordered]@{themeMode=(Number 'themeMode' 0);barStyle=(Number 'barStyle' 1);tabWidth=(Number 'tabWidth' 120);widthMode=(Number 'widthMode' 2);wrapTabs=$native.wrapTabs -ne '0';maxTabRows=(Number 'maxTabRows' 4);autoHide=$native.autoHide -eq '1';doubleClose=$native.doubleClose -eq '1';group=$native.group -ne '0';position=(Number 'position' 1);frameCloseAction=(Number 'frameCloseAction' 0)}
         preferences=(Get-OotPreferences);language=([OpenOfficeTab.Desktop.Api]::Language($script:DataRoot)|ConvertFrom-Json)
     }
 }
@@ -49,6 +49,35 @@ function Invoke-OotDesktopAction([string]$Name,$Request){
     if($Request.language -in @('zh-CN','en')){$script:OotLocale=$Request.language}
     switch($Name){
         'state' {return Get-OotState}
+        'mixed-group' {
+            Assert-OotSystemMutation
+            if($Request.host -notin @('Word','Excel','PowerPoint')){throw 'Unsupported Office host.'}
+            $officeApp=$null;$officeApi=$null
+            try{
+                $officeApp=[Runtime.InteropServices.Marshal]::GetActiveObject($Request.host+'.Application')
+                $officeApi=$officeApp.COMAddIns.Item('openOfficetab.Connect').Object
+                $officeState=$officeApi.GetState()|ConvertFrom-Json
+                if(-not $officeState.views.Count){return @{opened=$false}}
+                if(-not ('OotMixedForeground' -as [type])){
+                    Add-Type -TypeDefinition @'
+using System;using System.Runtime.InteropServices;
+public static class OotMixedForeground {
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w,out uint p);
+ [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint p);
+ public static void Grant(long window){uint pid;if(GetWindowThreadProcessId(new IntPtr(window),out pid)!=0)AllowSetForegroundWindow(pid);}
+}
+'@
+                }
+                $activeView=@($officeState.views|Where-Object id -eq $officeState.activeId)[0]
+                if(-not $activeView){$activeView=@($officeState.views)[0]}
+                [OotMixedForeground]::Grant([long]$activeView.hwnd)
+                [void]$officeApi.ShowOfficeGroups()
+                return @{opened=$true}
+            }catch{
+                [OpenOfficeTab.Desktop.Api]::RecordAction($script:DataRoot,'mixed-group','error',$_.Exception.GetBaseException().HResult,0)
+                return @{opened=$false}
+            }finally{$officeApi=$null;$officeApp=$null;[GC]::Collect();[GC]::WaitForPendingFinalizers()}
+        }
         'language' {
             if(($Request.mode -isnot [int] -and $Request.mode -isnot [long]) -or $Request.mode -lt 0 -or $Request.mode -gt 2){throw 'Invalid interface language.'}
             [OpenOfficeTab.Desktop.Api]::Merge($script:DataRoot,'openOfficetab',(@{language=[string]$Request.mode}|ConvertTo-Json -Compress))
@@ -59,9 +88,10 @@ function Invoke-OotDesktopAction([string]$Name,$Request){
             $changes=@{}
             foreach($property in $Request.changes.PSObject.Properties){
                 $key=$property.Name;$value=$property.Value
-                if($key -in @('autoHide','doubleClose')){if($value -isnot [bool]){throw 'Invalid boolean preference.'};$changes[$key]=[string][int]$value;continue}
-                $range=switch($key){'themeMode'{@(0,3)} 'barStyle'{@(0,1)} 'tabWidth'{@(80,360)} 'widthMode'{@(0,2)} default{throw 'Unknown appearance preference.'}}
+                if($key -in @('autoHide','doubleClose','group','wrapTabs')){if($value -isnot [bool]){throw 'Invalid boolean preference.'};$changes[$key]=[string][int]$value;continue}
+                $range=switch($key){'themeMode'{@(0,3)} 'barStyle'{@(0,1)} 'tabWidth'{@(80,360)} 'widthMode'{@(0,2)} 'maxTabRows'{@(2,6)} 'position'{@(1,3)} 'frameCloseAction'{@(0,2)} default{throw 'Unknown appearance preference.'}}
                 if(($value -isnot [int] -and $value -isnot [long]) -or $value -lt $range[0] -or $value -gt $range[1]){throw 'Invalid appearance preference.'}
+                if($key -eq 'position' -and $value -notin @(1,3)){throw 'Invalid appearance preference.'}
                 $changes[$key]=[string]$value
             }
             if($changes.Count){[OpenOfficeTab.Desktop.Api]::Merge($script:DataRoot,'openOfficetab',($changes|ConvertTo-Json -Compress))}
@@ -81,9 +111,10 @@ function Invoke-OotDesktopAction([string]$Name,$Request){
             $selected=if($Request.preserveHosts -eq $true -or $Name -eq 'repair'){@($oldState.hosts|Where-Object enabled|ForEach-Object name)}else{Get-OotSelectedHosts $Request $false}
             if(@($oldState.hosts|Where-Object registered).Count -eq 0 -and $selected.Count -eq 0){$selected=@('Word','Excel','PowerPoint')}
             $selection=if($selected.Count){$selected -join ','}else{'None'}
-            & (Join-Path $PSScriptRoot 'install.ps1') -Architecture $architecture -HostSelection $selection -CenterSource $Request.exePath -DesktopShortcut:($Request.shortcut -eq $true) -Language $script:OotLocale *>&1 | Out-Null
+            $integration=& (Join-Path $PSScriptRoot 'install.ps1') -Architecture $architecture -HostSelection $selection -CenterSource $Request.exePath -DesktopShortcut:($Request.shortcut -eq $true) -Language $script:OotLocale -PassThru
             $result=Get-OotState
             if(-not $result.installed -or -not $result.centerInstalled){throw '安装结果未通过校验。'}
+            $result.integrationWarnings=@($integration.integrationWarnings | Where-Object {$_})
             return $result
         }
         'diagnostics' {
@@ -163,7 +194,17 @@ try{
     try{[OpenOfficeTab.Desktop.Api]::RecordAction($script:DataRoot,$Action,'error',$ootFailure.Exception.GetBaseException().HResult,0)}catch{}
     $ootException=$ootFailure.Exception.GetBaseException()
     $ootLocale=if($script:OotLocale){$script:OotLocale}else{([OpenOfficeTab.Desktop.Api]::Language($script:DataRoot)|ConvertFrom-Json).locale}
-    $response=@{ok=$false;error=[OpenOfficeTab.Desktop.Api]::LocalizedError($ootException.Message,$ootLocale,$ootException.HResult);errorCode=$ootException.HResult}
+    $stage=[string]$ootException.Data['OotInstallStage']
+    $stageMessage=if($Action -in @('install','repair')){
+        switch($stage){
+            'install-payload'{'无法部署 Office 加载项文件。'}
+            'install-registration'{'无法注册 Office 加载项。'}
+            'install-center'{'无法部署管理中心。'}
+        }
+    }
+    if($stageMessage){try{[OpenOfficeTab.Desktop.Api]::RecordAction($script:DataRoot,$stage,'error',$ootException.HResult,0)}catch{}}
+    $message=if($stageMessage){$stageMessage}else{$ootException.Message}
+    $response=@{ok=$false;error=[OpenOfficeTab.Desktop.Api]::LocalizedError($message,$ootLocale,$ootException.HResult);errorCode=$ootException.HResult}
     if($ResultFile){[IO.File]::WriteAllText($ResultFile,($response|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))}
     $response | ConvertTo-Json -Compress
     exit 1

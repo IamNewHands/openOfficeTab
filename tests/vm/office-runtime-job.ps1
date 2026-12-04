@@ -1,10 +1,12 @@
-﻿param([ValidateSet('Preflight','Run','Cleanup','RecoverFixtures')][string]$Action='Preflight',[Parameter(Mandatory)][string]$JobDirectory)
+﻿param([ValidateSet('Preflight','Run','Cleanup','RecoverFixtures','Inspect')][string]$Action='Preflight',[Parameter(Mandatory)][string]$JobDirectory,[string]$OperationId)
 $ErrorActionPreference='Stop'
+if($OperationId -and $OperationId -notmatch '^[a-f0-9]{32}$'){throw 'Invalid operation identity.'}
 $jobDirectory=[IO.Path]::GetFullPath($JobDirectory)
 if([IO.Path]::GetDirectoryName($jobDirectory) -ne 'C:\OOT-QA\runs' -or [IO.Path]::GetFileName($jobDirectory) -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$'){throw 'Invalid guest job directory.'}
 $request=Get-Content (Join-Path $jobDirectory 'request.json') -Raw|ConvertFrom-Json
 $jobId=[IO.Path]::GetFileName($jobDirectory);$root=Join-Path $jobDirectory 'package'
 if($request.schema -ne 1 -or $request.jobId -ne $jobId){throw 'Request identity mismatch.'}
+if($request.suite -and $request.suite -notin @('full','mixed-office')){throw 'Unknown validation suite.'}
 Add-Type @'
 using System;using System.Text;using System.Collections.Generic;using System.Runtime.InteropServices;
 public static class OfficeVmDesktop {
@@ -27,11 +29,25 @@ public static class OfficeVmDesktop {
 }
 '@
 function Preflight {
- return @{jobId=$jobId;status='complete';utc=[DateTime]::UtcNow.ToString('o');unlocked=[OfficeVmDesktop]::Unlocked();session=(Get-Process -Id $PID).SessionId;dpi=[OfficeVmDesktop]::GetDpiForSystem();officeCount=@(Get-Process WINWORD,EXCEL,POWERPNT -ErrorAction SilentlyContinue).Count;centerCount=@(Get-Process openOfficetab.Center -ErrorAction SilentlyContinue).Count;sleepPolicy=(& powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE|Out-String)}
+ return @{jobId=$jobId;operationId=$OperationId;status='complete';utc=[DateTime]::UtcNow.ToString('o');unlocked=[OfficeVmDesktop]::Unlocked();session=(Get-Process -Id $PID).SessionId;dpi=[OfficeVmDesktop]::GetDpiForSystem();officeCount=@(Get-Process WINWORD,EXCEL,POWERPNT -ErrorAction SilentlyContinue).Count;centerCount=@(Get-Process openOfficetab.Center -ErrorAction SilentlyContinue).Count;sleepPolicy=(& powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE|Out-String)}
 }
 if($Action -eq 'Preflight'){Preflight|ConvertTo-Json -Depth 6|Set-Content (Join-Path $jobDirectory 'preflight.json') -Encoding UTF8;return}
+if($Action -eq 'Inspect'){
+ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+ $windows=@()
+ foreach($process in @(Get-Process WINWORD,EXCEL,POWERPNT -ErrorAction SilentlyContinue)){
+  $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
+  foreach($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$condition)){
+   $buttons=@();foreach($button in $window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))){
+    if($button.Current.Name -match '取消|Cancel|不保存|保存'){$buttons+=@{name=$button.Current.Name;hwnd=$button.Current.NativeWindowHandle;patterns=@($button.GetSupportedPatterns()|ForEach-Object Id)}}
+   }
+   $windows+=@{pid=$process.Id;startUtc=$process.StartTime.ToUniversalTime().ToString('o');title=$window.Current.Name;hwnd=$window.Current.NativeWindowHandle;class=$window.Current.ClassName;buttons=$buttons}
+  }
+ }
+ @{jobId=$jobId;operationId=$OperationId;status='passed';unlocked=[OfficeVmDesktop]::Unlocked();windows=$windows}|ConvertTo-Json -Depth 7|Set-Content (Join-Path $jobDirectory 'inspection.json') -Encoding UTF8;return
+}
 if($Action -eq 'Cleanup'){
- $cleanup=@{jobId=$jobId;status='blocked';utc=[DateTime]::UtcNow.ToString('o')}
+ $cleanup=@{jobId=$jobId;operationId=$OperationId;status='blocked';utc=[DateTime]::UtcNow.ToString('o')}
  try{
   $ready=Preflight;if($ready.officeCount -or $ready.centerCount){throw 'Application still running; cleanup stopped.'}
   $state=Get-Content (Join-Path $jobDirectory 'result.json') -Raw|ConvertFrom-Json
@@ -45,6 +61,7 @@ if($Action -eq 'Cleanup'){
 }
 $report=@{jobId=$jobId;version=$request.version;status='running';startedUtc=[DateTime]::UtcNow.ToString('o');executorPid=$PID;executorStartUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o');stages=@()}
 function Write-Report([string]$name){
+ $report.operationId=$OperationId
  # The host may be copying the previous report. Never truncate that file;
  # atomically replace it, allowing a bounded wait for a non-delete-sharing reader.
  $target=Join-Path $jobDirectory $name;$temporary=$target+'.'+$PID+'.tmp'
@@ -70,21 +87,86 @@ function Run([string]$label,[string]$file,[string[]]$extra){
  $report.stages+=@{name=$label;pid=$childId;startedUtc=$started;exitCode=$child.ExitCode;status=$(if($child.ExitCode -eq 0){'passed'}else{'failed'})};Report
  if($child.ExitCode -ne 0){throw "Stage failed: $label"}
 }
-function Close-Fixtures {
+function Close-Fixtures([switch]$RecoverLifecycle) {
  . (Join-Path $root 'tests/common.ps1')
  foreach($hostName in 'Word','Excel','PowerPoint'){
+  $report.recoveryStep='attach-'+$hostName;Report
+  if($RecoverLifecycle -and -not @(Get-Process @{Word='WINWORD';Excel='EXCEL';PowerPoint='POWERPNT'}[$hostName] -ErrorAction SilentlyContinue).Count){
+   $report.stages+=@{name=('fixture-exit-'+$hostName);status='skipped';reason='not-running'};Report;continue
+  }
   $expected=Join-Path $root ('tests/fixtures/'+@{Word='word-demo.docx';Excel='excel-demo.xlsx';PowerPoint='powerpoint-demo.pptx'}[$hostName])
+  if($RecoverLifecycle -and $hostName -eq 'Word'){
+   $nativeProcess=@(Get-Process WINWORD);if($nativeProcess.Count -ne 1){throw 'Ambiguous Word recovery process.'};$nativeProcess=$nativeProcess[0]
+   if($nativeProcess.StartTime.ToUniversalTime() -lt [DateTime]::Parse($before.executorStartUtc).ToUniversalTime()){throw 'Word predates this job; preserved.'}
+   Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+   $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$nativeProcess.Id)
+   foreach($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$condition)){
+    $buttons=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))
+    foreach($button in $buttons){if($button.Current.Name -match '^(取消|Cancel)(\(|$)'){$pattern=$button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern);if($pattern){$pattern.Invoke();$report.stages+=@{name='cancel-owned-Word-save-prompt';status='passed'};Report;Start-Sleep -Milliseconds 200};break}}
+   }
+  }
+  $app=$null;$docs=$null;$api=$null;$owned=@();$candidate=$null
+  try{
   $app=[OfficeRot]::Attach($hostName)
   if($hostName -eq 'Word'){$docs=$app.Documents}elseif($hostName -eq 'Excel'){$docs=$app.Workbooks}else{$docs=$app.Presentations}
+  if($RecoverLifecycle -and $hostName -eq 'Word'){
+   $denseFolder=$null
+   foreach($directory in @(Get-ChildItem (Join-Path $root 'artifacts') -Directory -Filter 'dense-runtime-Word-*')){
+    $recordPath=Join-Path $directory.FullName 'result.json';if(-not(Test-Path $recordPath)){continue}
+    $record=Get-Content $recordPath -Raw|ConvertFrom-Json
+    if($record.pid -eq $nativeProcess.Id -and ([datetime]$record.processStartUtc).ToUniversalTime().Ticks -eq $nativeProcess.StartTime.ToUniversalTime().Ticks -and $record.documentCount -eq 40){$denseFolder=$directory.FullName;break}
+   }
+   if($denseFolder){
+    if($docs.Count -ne 40){throw 'Dense recovery count changed; preserved.'}
+    $expectedHash=(Get-FileHash (Join-Path $root 'tests/fixtures/word-demo.docx')).Hash
+    for($index=1;$index -le $docs.Count;$index++){
+     $candidate=$docs.Item($index)
+     try{if([IO.Path]::GetDirectoryName($candidate.FullName) -ine $denseFolder -or [IO.Path]::GetFileName($candidate.FullName) -notmatch '^\d{2}-demo\.docx$' -or -not $candidate.Saved -or (Get-FileHash $candidate.FullName).Hash -ne $expectedHash){throw 'Unknown/edited dense document preserved.'}}
+     finally{Release-OotOfficeReferences @($candidate) -Borrowed;$candidate=$null}
+    }
+    for($index=$docs.Count;$index -ge 1;$index--){$candidate=$docs.Item($index);try{$candidate.Close()}finally{Release-OotOfficeReferences @($candidate) -Borrowed;$candidate=$null}}
+    try{Invoke-OotOfficeQuit -Application $app -HostName Word}catch{if(-not $nativeProcess.HasExited){throw}}
+    Release-OotOfficeReferences @($docs,$app);$docs=$null;$app=$null;[GC]::Collect();[GC]::WaitForPendingFinalizers()
+    if(-not $nativeProcess.WaitForExit(30000)){throw 'Dense recovery did not exit normally.'}
+    $report.stages+=@{name='dense-fixture-normal-exit';pid=$nativeProcess.Id;status='passed'};Report;continue
+   }
+   if($docs.Count -gt 4){throw 'Unexpected recovery document count.'}
+   $owned=@();$hasMarker=$false;$hasFixture=$false;$recoveryMarker='PRIVATE_TEST_MARKER_not_for_diagnostics'
+   $automationOwned=$false
+   foreach($recordFile in @(Get-ChildItem (Join-Path $root 'artifacts') -Filter 'owned-document.json' -Recurse -File -ErrorAction SilentlyContinue)){
+    if($recordFile.Directory.Name -notlike 'automation-cleanup-*'){continue}
+    $record=Get-Content $recordFile.FullName -Raw|ConvertFrom-Json
+    if($record.host -eq 'Word' -and $record.pid -eq $nativeProcess.Id -and ([datetime]$record.startedUtc).ToUniversalTime().Ticks -eq $nativeProcess.StartTime.ToUniversalTime().Ticks -and $record.marker -eq 'OOT_OWNED_CLEANUP_REGRESSION'){$automationOwned=$true}
+   }
+   foreach($candidate in $docs){
+    if($candidate.FullName -eq $expected -and $candidate.Saved){$hasFixture=$true}
+    elseif(-not $candidate.Path){$text=$candidate.Content.Text.TrimEnd([char]13,[char]10);if($text -eq 'PRIVATE_TEST_MARKER_not_for_diagnostics'){$hasMarker=$true}elseif($automationOwned -and $text -eq 'OOT_OWNED_CLEANUP_REGRESSION'){$hasMarker=$true;$recoveryMarker=$text}elseif($text){throw 'Unknown unsaved content preserved.'}}
+    else{throw 'Unknown/edited document preserved during recovery.'}
+    $owned+=,$candidate
+   }
+   if($docs.Count -and -not $hasMarker -and -not $hasFixture){throw 'Lifecycle ownership could not be established.'}
+   if($hasMarker){$recovered=Join-Path $jobDirectory ('recovered-lifecycle-'+[guid]::NewGuid().ToString('N')+'.txt');[IO.File]::WriteAllText($recovered,$recoveryMarker);$report.stages+=@{name='preserve-owned-lifecycle-marker';status='passed';file=[IO.Path]::GetFileName($recovered)};Report}
+   foreach($candidate in $owned){$candidate.Close(0)}
+   try{Invoke-OotOfficeQuit -Application $app -HostName Word -WordSaveChanges 0}catch{if(Get-Process -Id $nativeProcess.Id -ErrorAction SilentlyContinue){throw}}
+   Release-OotOfficeReferences (@($owned)+@($docs,$app))
+   $owned=@();$candidate=$null;$value=$null;$docs=$null;$app=$null;[GC]::Collect();[GC]::WaitForPendingFinalizers()
+   if(-not $nativeProcess.WaitForExit(30000)){throw 'Recovered Word process did not exit normally.'}
+   $report.stages+=@{name='fixture-exit-Word';pid=$nativeProcess.Id;status='passed'};Report;continue
+  }
   if($docs.Count -ne 1 -or $docs.Item(1).FullName -ne $expected -or -not $docs.Item(1).Saved){throw 'Unknown/edited document preserved during cleanup.'}
   $api=$app.COMAddIns.Item('openOfficetab.Connect').Object;$state=$api.GetState()|ConvertFrom-Json
   $process=@(Get-Process @{Word='WINWORD';Excel='EXCEL';PowerPoint='POWERPNT'}[$hostName]);if($process.Count -ne 1){throw 'Ambiguous fixture process.'}
   $nativeProcess=$process[0];$started=$nativeProcess.StartTime.ToUniversalTime().ToString('o');$processId=$nativeProcess.Id
   $api.Close([long]$state.views[0].id)|Out-Null
-  foreach($value in @($api,$docs,$app)){if($value -and [Runtime.InteropServices.Marshal]::IsComObject($value)){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($value)}}
+  Release-OotOfficeReferences @($api,$docs,$app)
   $api=$null;$docs=$null;$app=$null;[GC]::Collect();[GC]::WaitForPendingFinalizers()
   if(-not $nativeProcess.WaitForExit(30000)){throw "Owned fixture did not exit normally: $hostName"}
   $report.stages+=@{name=('fixture-exit-'+$hostName);pid=$processId;startedUtc=$started;status='passed'};Report
+  }finally{
+   Release-OotOfficeReferences (@($owned)+@($candidate,$api,$docs,$app))
+   $owned=@();$candidate=$null;$api=$null;$docs=$null;$app=$null
+   [GC]::Collect();[GC]::WaitForPendingFinalizers()
+  }
  }
 }
 if($Action -eq 'RecoverFixtures'){
@@ -94,7 +176,7 @@ if($Action -eq 'RecoverFixtures'){
  $report=@{jobId=$jobId;status='running';stages=@();action='recover-fixtures'}
  # Keep the initial failed result immutable. Recovery has its own report.
  function Report {Write-Report 'recovery.json'}
- try{Report;Ready;Close-Fixtures;$report.status='passed'}catch{$report.status='failed';$report.error=$_.Exception.Message}finally{Report}
+ try{Report;Ready;Close-Fixtures -RecoverLifecycle;$report.status='passed'}catch{$report.status='failed';$report.error=$_.Exception.Message;$report.stack=$_.ScriptStackTrace}finally{Report}
  return
 }
 $mutex=[Threading.Mutex]::new($false,'Local\openOfficetab.OfficeVmRuntime');$held=$false;$awake=0
@@ -125,10 +207,18 @@ try{
  if(-not $installed.ok){throw 'Unified installer reported failure.'}
  $report.stages+=@{name='unified-install';pid=$setup.Id;exitCode=$setup.ExitCode;status='passed'};Report
  Run 'registration' (Join-Path $root 'tests/desktop-install-runtime.ps1') @('-Architecture','x86','-ExpectedVersion',$request.version)
+ Run 'automation-cleanup' (Join-Path $root 'tests/office-automation-cleanup-runtime.ps1') @('-Architecture','x86')
+ if($request.suite -ne 'mixed-office'){
  foreach($hostName in 'Word','Excel','PowerPoint'){Run ('lifecycle-'+$hostName) (Join-Path $root 'tests/lifecycle-process-runtime.ps1') @('-HostName',$hostName)}
  Run 'save' (Join-Path $root 'tests/save-suite-runtime.ps1') @('-Architecture','x86','-Root',$root)
  Run 'open-fixtures' (Join-Path $root 'tests/desktop-install-runtime.ps1') @('-Architecture','x86','-ExpectedVersion',$request.version,'-OpenFixtures')
  try{Run 'language' (Join-Path $root 'tests/language-runtime.ps1') @('-Architecture','x86','-ExpectedVersion',$request.version)}finally{Close-Fixtures}
+ }
+ $report.suite=if($request.suite){$request.suite}else{'full'}
+ Run 'ribbon-icons' (Join-Path $root 'tests/ribbon-icons-runtime.ps1') @('-Architecture','x86')
+ foreach($hostName in 'Word','Excel','PowerPoint'){Run ('dense-'+$hostName) (Join-Path $root 'tests/dense-tabs-process-runtime.ps1') @('-HostName',$hostName,'-Architecture','x86')}
+ Run 'mixed-office' (Join-Path $root 'tests/mixed-office-runtime.ps1') @('-Architecture','x86')
+ Run 'powerpoint-live-rename' (Join-Path $root 'tests/powerpoint-live-rename-runtime.ps1') @('-Architecture','x86')
  # Entry-point integration only: full management-center UI coverage is on
  # the x64 host. Exclude Tauri's hidden resize window by visibility and size.
  $centerPath=(Get-ItemProperty HKCU:\Software\openOfficetab).CenterPath
@@ -150,6 +240,6 @@ try{
 finally{
  if($awake){[void][OfficeVmDesktop]::SetThreadExecutionState($awake)}
  if($held){$mutex.ReleaseMutex()};$mutex.Dispose();$report.wakeReleased=$true;$report.endedUtc=[DateTime]::UtcNow.ToString('o');Report
- $files=@(Get-ChildItem $jobDirectory -File -Recurse|Where-Object {$_.Length -gt 0 -and ($_.Extension -in '.json','.log','.error') -and $_.Name -ne 'evidence-index.json'}|ForEach-Object {@{path=$_.FullName.Substring($jobDirectory.Length+1);length=$_.Length;sha256=(Get-FileHash $_.FullName).Hash}})
+ $files=@(Get-ChildItem $jobDirectory -File -Recurse|Where-Object {$_.Length -gt 0 -and ($_.Extension -in '.json','.log','.error','.png') -and $_.Name -ne 'evidence-index.json'}|ForEach-Object {@{path=$_.FullName.Substring($jobDirectory.Length+1);length=$_.Length;sha256=(Get-FileHash $_.FullName).Hash}})
  @{jobId=$jobId;files=$files}|ConvertTo-Json -Depth 6|Set-Content (Join-Path $jobDirectory 'evidence-index.json') -Encoding UTF8
 }

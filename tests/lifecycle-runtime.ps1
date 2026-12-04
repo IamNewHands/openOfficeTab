@@ -1,9 +1,10 @@
-﻿param([ValidateSet('Word','Excel','PowerPoint')][string]$HostName='Word',[switch]$UseExistingFixture,[string]$ExpectedVersion='0.2.3',[switch]$DeferProcessExitCheck)
+﻿param([ValidateSet('Word','Excel','PowerPoint')][string]$HostName='Word',[switch]$UseExistingFixture,[string]$ExpectedVersion='0.3.0',[switch]$DeferProcessExitCheck)
 $ErrorActionPreference='Stop'
 if($env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY){throw 'Run outside the development process context.'}
 $taskRoot=Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'common.ps1')
-Add-Type -TypeDefinition @'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -ReferencedAssemblies @('System.dll',[Windows.Automation.AutomationElement].Assembly.Location,[Windows.Automation.AutomationPattern].Assembly.Location) -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
@@ -34,6 +35,9 @@ public static class TestWindows {
  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr w,uint flags);
  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ [StructLayout(LayoutKind.Sequential)] struct Rect{public int Left,Top,Right,Bottom;}
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w,out Rect rect);
+ public static int[] PhysicalCenter(long w){var old=SetThreadDpiAwarenessContext(new IntPtr(-4));try{Rect r;if(!GetWindowRect(new IntPtr(w),out r))throw new InvalidOperationException("Missing test control.");return new[]{(r.Left+r.Right)/2,(r.Top+r.Bottom)/2};}finally{SetThreadDpiAwarenessContext(old);}}
  public static void Front(long w){var window=new IntPtr(w);SetWindowPos(window,IntPtr.Zero,0,0,0,0,0x13);SetForegroundWindow(window);}
  public static void ExposeDropTarget(long w,bool above){SetWindowPos(new IntPtr(w),new IntPtr(above?-1:-2),0,0,0,0,0x13);}
  public static object RootAt(int x,int y){var old=SetThreadDpiAwarenessContext(new IntPtr(-4));try{return GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2).ToInt64();}finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}}
@@ -41,6 +45,21 @@ public static class TestWindows {
  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
+ static int cancelGeneration;public static int PromptCancels;
+ public static void DisarmCancel(){System.Threading.Interlocked.Increment(ref cancelGeneration);}
+ public static void ArmCancel(long root,uint pid){
+  int ticket=System.Threading.Interlocked.Increment(ref cancelGeneration);
+  var thread=new System.Threading.Thread(()=>{var end=DateTime.UtcNow.AddSeconds(10);while(ticket==cancelGeneration&&DateTime.UtcNow<end){
+   try{var frame=System.Windows.Automation.AutomationElement.FromHandle(new IntPtr(root));if(frame.Current.ProcessId!=pid)return;
+    var condition=new System.Windows.Automation.AndCondition(new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.ControlTypeProperty,System.Windows.Automation.ControlType.Button),
+     new System.Windows.Automation.OrCondition(new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.NameProperty,"\u53d6\u6d88"),new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.NameProperty,"Cancel")));
+    var button=frame.FindFirst(System.Windows.Automation.TreeScope.Descendants,condition);object pattern;
+    if(button!=null&&button.Current.IsEnabled&&button.TryGetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern,out pattern)){
+     ((System.Windows.Automation.InvokePattern)pattern).Invoke();System.Threading.Interlocked.Increment(ref PromptCancels);return;}
+   }catch(System.Windows.Automation.ElementNotAvailableException){return;}
+   System.Threading.Thread.Sleep(40);
+  }});thread.IsBackground=true;thread.Start();
+ }
 }
 '@
 function Wait-State([scriptblock]$check){
@@ -128,9 +147,11 @@ try{
     # Avoid automating that dialog: cancel the native event with the test-only
     # Saved flag temporarily set, then restore unsaved status and verify content.
     if($HostName -eq 'PowerPoint'){Set-TestSaved $created $true}
+    if($HostName -eq 'Word'){[TestWindows]::ArmCancel([long]$newRoot,$officePid)}
     $api.CloseOther($independentId)
     $batchCancelled=Wait-State {param($s)$s.views.Count -eq 3 -and -not $s.diagnostics.closePending}
     $hook.Armed=$false
+    [TestWindows]::DisarmCancel()
     if($HostName -eq 'PowerPoint'){Set-TestSaved $created $false}
     if($created.Saved){throw 'Cancelled batch close changed unsaved content.'}
     # This is our own new test document, never a user file.
@@ -163,6 +184,12 @@ try{
     # tests the drop command, without depending on Windows foreground grants.
     [TestWindows]::ExposeDropTarget([long]$baseRoot,$true)
     try{
+        $api.Refresh()|Out-Null
+        $dropState=Wait-State {param($s)($s.paneMetrics|Where-Object viewId -eq $baseId).displayVisible}
+        $targetPane=$dropState.paneMetrics|Where-Object viewId -eq $baseId
+        $physical=[TestWindows]::PhysicalCenter([long]$targetPane.controlHwnd)
+        $dropX=$physical[0]
+        $dropY=$physical[1]
         $dropDeadline=[DateTime]::UtcNow.AddSeconds(3)
         while([long][TestWindows]::RootAt($dropX,$dropY) -ne [long]$baseRoot -and [DateTime]::UtcNow -lt $dropDeadline){Start-Sleep -Milliseconds 80}
         if([long][TestWindows]::RootAt($dropX,$dropY) -ne [long]$baseRoot){throw 'Target bar is not exposed under the test drop coordinates.'}
@@ -187,10 +214,12 @@ try{
     $api.SetTabWidth($originalWidth,$originalMode)|Out-Null
     $hook.Armed=$true
     if($HostName -eq 'PowerPoint'){Set-TestSaved $created $true}
+    if($HostName -eq 'Word'){[TestWindows]::ArmCancel([long]$newRoot,$officePid)}
     $closeRequest=$api.Close($newId)
     if($HostName -ne 'PowerPoint' -and $closeRequest){throw 'Last unsaved document cancellation was ignored.'}
     $lastCancelled=Wait-State {param($s)$s.views.Count -eq 1 -and ($HostName -eq 'PowerPoint' -or -not $s.views[0].saved) -and -not $s.diagnostics.closePending}
     $hook.Armed=$false
+    [TestWindows]::DisarmCancel()
     if($HostName -eq 'PowerPoint'){Set-TestSaved $created $false}
     $hook.Dispose();$hook=$null
     Set-TestSaved $created $true # Discard only our deliberately generated marker.
@@ -212,6 +241,14 @@ try{
     Write-Output $_.ScriptStackTrace
     throw
 }finally{
+    [TestWindows]::DisarmCancel()
     if($api){try{$api.SetTabWidth($originalWidth,$originalMode)|Out-Null}catch{}}
     if($hook){try{$hook.Dispose()}catch{}}
+    Release-OotOfficeReferences @($batchDocument,$created,$extra,$fixture,$collection,$api,$app,$running)
+    $batchDocument=$null;$created=$null;$extra=$null;$fixture=$null;$collection=$null;$api=$null;$app=$null;$running=$null
+    [GC]::Collect();[GC]::WaitForPendingFinalizers()
+    if($officePid -and $officeStartUtc){
+        $cleanup=Stop-OotOwnedEmptyOffice -HostName $HostName -ProcessId $officePid -ProcessStartUtc $officeStartUtc
+        $cleanup|ConvertTo-Json|Set-Content (Join-Path $taskRoot ('artifacts/lifecycle-'+$HostName+'-cleanup.json')) -Encoding UTF8
+    }
 }
