@@ -74,9 +74,10 @@ jobs:
             & gh release create $tag @files --repo ${{ github.repository }} --title $title --notes $notes --prerelease
           }
 
+          # Only prune other nightly builds; versioned stable releases are kept.
           $releases = (& gh release list --repo ${{ github.repository }} --json tagName --jq '.[].tagName')
           foreach ($r in $releases) {
-            if ($r -and $r -ne $tag) {
+            if ($r -and $r -ne $tag -and $r -like 'nightly*') {
               & gh release delete $r --repo ${{ github.repository }} --yes --cleanup-tag
             }
           }
