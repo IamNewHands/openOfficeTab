@@ -14,6 +14,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("scripts/diagnose.ps1", asset!("scripts/diagnose.ps1")),
     ("scripts/desktop-context.ps1", asset!("scripts/desktop-context.ps1")),
     ("scripts/localization.ps1", asset!("scripts/localization.ps1")),
+    ("scripts/messages.console.json", asset!("scripts/messages.console.json")),
     ("scripts/office-architecture.ps1", asset!("scripts/office-architecture.ps1")),
 ];
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
@@ -69,19 +70,25 @@ pub fn backend(action: &str, mut request: Value) -> Result<Value, String> {
 }
 pub struct Runtime { serial: Mutex<()>, update_check: Mutex<()>, pub critical: AtomicBool }
 impl Default for Runtime { fn default() -> Self { Self { serial: Mutex::new(()), update_check: Mutex::new(()), critical: AtomicBool::new(false) } } }
+impl Runtime {
+    pub(super) fn write(&self, action: &str, request: Value) -> Result<Value, String> {
+        let _lock = self.serial.lock().map_err(|_| "Service lock failed.")?;
+        self.critical.store(true, Ordering::SeqCst);
+        let result = backend(action, request);
+        self.critical.store(false, Ordering::SeqCst);
+        result
+    }
+}
 #[tauri::command]
 pub async fn service(action: String, mut request: Value, state: tauri::State<'_, Arc<Runtime>>) -> Result<Value, String> {
     if !request.is_object() { return Err("Invalid request.".into()); }
-    if !["state","mixed-group","language","appearance","hosts","install","repair","diagnostics","preferences","check-update","probe-routes","download-update","apply-update","uninstall"].contains(&action.as_str()) { return Err("Unsupported action.".into()); }
+    if !["state","mixed-group","language","appearance","document-settings","hosts","install","repair","diagnostics","preferences","check-update","probe-routes","download-update","apply-update","uninstall"].contains(&action.as_str()) { return Err("Unsupported action.".into()); }
     request["preserveHosts"] = json!(false);
+    request["allowMissingOffice"] = json!(false);
     let runtime = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _check = if action == "check-update" {Some(runtime.update_check.lock().map_err(|_| "Service lock failed.".to_string())?)} else {None};
-        let critical = ["language","appearance","hosts","install","repair","preferences","apply-update","uninstall"].contains(&action.as_str());
-        let _lock = if critical {Some(runtime.serial.lock().map_err(|_| "Service lock failed.".to_string())?)} else {None};
-        if critical {runtime.critical.store(true, Ordering::SeqCst);}
-        let result = backend(&action, request);
-        if critical {runtime.critical.store(false, Ordering::SeqCst);}
-        result
+        let critical = ["language","appearance","document-settings","hosts","install","repair","preferences","apply-update","uninstall"].contains(&action.as_str());
+        if critical {runtime.write(&action, request)} else {backend(&action, request)}
     }).await.map_err(|e| e.to_string())?
 }

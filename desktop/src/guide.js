@@ -11,14 +11,15 @@ export function bindGuide(panel, applyAppearance, exit) {
     {app:'Excel', name:'年度预算.xlsx', ribbon:'公式'},
     {app:'PowerPoint', name:'项目汇报.pptx', ribbon:'幻灯片放映'}
   ];
-  const modes = {separate:'各窗口独立',application:'按应用分组',mixed:'跨应用混合组（实验）'};
-  const defaults = {themeMode:0,barStyle:1,position:1,wrapTabs:true,maxTabRows:4,autoHide:false,group:true,frameCloseAction:0};
+  const modes = {separate:'各窗口独立',application:'按应用分组',mixed:'跨应用混合组'};
+  const defaults = {themeMode:0,barStyle:1,grayPanel:false,position:1,wrapTabs:true,maxTabRows:4,autoHide:false,group:true,autoMixedGroup:false,frameCloseAction:0};
   let step = 0;
   let draft = {...defaults};
   let baseline = {...defaults};
   let grouping = 'application';
   let selected = 0;
   let saving = false;
+  let systemThemes = {};
 
   function renderPreview() {
     const preview = find('[data-guide-sample]');
@@ -27,9 +28,12 @@ export function bindGuide(panel, applyAppearance, exit) {
     const mixed = grouping === 'mixed' && !single;
     const docs = single ? [sample] : samples;
     const tabs = mixed ? docs : docs.filter(doc => doc.app === sample.app);
-    preview.dataset.theme = ['auto','light','dark','system'][draft.themeMode];
+    const dark=draft.themeMode===2||(draft.themeMode===3&&systemThemes.windowsDark)||(draft.themeMode===0&&systemThemes.officeDark);
+    preview.dataset.theme = dark?'dark':'light';
     preview.dataset.style = draft.barStyle === 1 ? 'open' : 'panel';
-    preview.dataset.position = draft.position === 3 ? 'bottom' : 'top';
+    preview.dataset.grayPanel = String(draft.grayPanel);
+    preview.dataset.officeGray = String(draft.themeMode===0&&Boolean(systemThemes.officeDarkGray));
+    preview.dataset.position = ['left','top','right','bottom'][draft.position] || 'top';
     preview.dataset.wrap = String(draft.wrapTabs);
     preview.style.setProperty('--p-rows',draft.maxTabRows);
     preview.dataset.app = sample.app;
@@ -60,10 +64,12 @@ export function bindGuide(panel, applyAppearance, exit) {
     });
     all('[data-guide-mode]').forEach(control => control.checked = control.value === grouping);
     all('[data-guide-setting]').forEach(control => {
-      const value = draft[control.dataset.guideSetting];
+      const setting=control.dataset.guideSetting;
+      const value = draft[setting];
       if(control.type === 'checkbox') control.checked = value;
-      else control.value = control.dataset.guideSetting === 'wrapTabs' ? (value ? '1' : '0') : String(value);
-      if(control.dataset.guideSetting === 'maxTabRows') control.disabled = !draft.wrapTabs;
+      else control.value = typeof value==='boolean' ? String(Number(value)) : String(value);
+      if(setting === 'maxTabRows') control.disabled = !draft.wrapTabs;
+      if(setting === 'grayPanel') control.disabled = draft.barStyle!==0;
     });
     all('[data-guide-close]').forEach(node => node.hidden = grouping === 'separate');
     find('[data-guide-mixed-note]').hidden = grouping !== 'mixed';
@@ -77,7 +83,7 @@ export function bindGuide(panel, applyAppearance, exit) {
     renderPreview();
   }
 
-  find('[data-guide-exit]').onclick = () => {if(!saving) exit(false);};
+  find('[data-guide-exit]').onclick = () => {if(!saving) exit();};
   back.onclick = () => {step--;render();};
   next.onclick = async () => {
     if(saving) return;
@@ -86,7 +92,7 @@ export function bindGuide(panel, applyAppearance, exit) {
     saving = true;
     try {
       if(Object.keys(changes).length && !await applyAppearance(changes)) return;
-      exit(grouping === 'mixed');
+      exit();
     } finally {
       saving = false;
     }
@@ -94,10 +100,12 @@ export function bindGuide(panel, applyAppearance, exit) {
   all('[data-guide-mode]').forEach(control => control.onchange = () => {
     grouping = control.value;
     draft.group = grouping !== 'separate';
+    draft.autoMixedGroup = grouping === 'mixed';
     render();
   });
   all('[data-guide-setting]').forEach(control => control.onchange = () => {
-    draft[control.dataset.guideSetting] = control.type === 'checkbox' ? control.checked : control.dataset.guideSetting === 'wrapTabs' ? control.value === '1' : Number(control.value);
+    const setting=control.dataset.guideSetting;
+    draft[setting] = control.type === 'checkbox' ? control.checked : typeof defaults[setting]==='boolean' ? control.value === '1' : Number(control.value);
     render();
   });
   find('[data-guide-single]').onchange = renderPreview;
@@ -109,11 +117,12 @@ export function bindGuide(panel, applyAppearance, exit) {
   });
 
   return {
-    open(appearance) {
+    open(appearance, themes) {
       step = 0;
+      systemThemes = themes??{};
       baseline = Object.fromEntries(Object.entries(defaults).map(([key,value]) => [key,appearance?.[key] ?? value]));
       draft = {...baseline};
-      grouping = baseline.group ? 'application' : 'separate';
+      grouping = baseline.autoMixedGroup ? 'mixed' : baseline.group ? 'application' : 'separate';
       selected = 0;
       find('[data-guide-single]').checked = false;
       render();

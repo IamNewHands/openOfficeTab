@@ -6,9 +6,15 @@ VMware Tools、桌面桥接、可选 SSH 与各层界面驱动的职责和实测
 
 ## 简体中文
 
-按顺序执行：离线回归 → 候选安装与加载身份 → 三宿主生命周期及实际保存 → 管理中心通道、语言与窗口尺寸 → 修复、保留设置卸载与重装 → 汇总及清理。x64 使用宿主机 Office，x86 使用指定 VMware 客机的交互桌面。传输成功或会话 0 进程不代表桌面验收通过。
+1. 启动发布校验前，先在宿主机交互会话运行 `scripts/test-office-host-preflight.ps1`，核对 Office 和管理中心残留进程，包括没有窗口的后台实例。脚本记录 PID、启动时间和会话，保留现有进程。冻结一份候选包，记录提交、EXE、ZIP 和两个 DLL 的 SHA-256。宿主预检通过后，离线检查、x64 实机测试和 x86 客机准备可并行。
+2. 常规发布先列出新增功能、关联行为和受影响的 Office 应用，再在两种架构上选测。共享标签栏或混合组变化可能同时影响三件套。保留安装、载荷选择和注册检查。重大架构改动或跨多个子系统的回归才显式使用 `-Suite full`。验收清单单列范围外和未运行的项目。
+3. x86 客机确认 Tools 与交互桌面后，先跑短任务，写入并重读 UTF-8 检查点，再按长度和 SHA-256 校验证据回传。通过后才上传安装器、ZIP 和 QA 包。短任务失败只排查环境，暂停启动 Office，无需重建候选包。
+4. 连续两次传输错误、默认 90 秒未收到新心跳或达到任务总时限时，停止等待。客机另设阶段时限。保留最后一份真实报告和已通过的检查点。环境恢复后优先用原 jobId 执行 `Collect`。仍有待测项时，用同一候选包、新 jobId 和 `-ResumeFromJobId` 续跑。只复用载荷、环境和阶段输入匹配的证据。安装、注册和有状态的相关步骤按所选套件执行。
+5. 发布清单核对每个必测项的最终结果及来源，之后公开两平台的同一版本，并独立核验附件与签名。官网上线、WinGet 审核和 issue 回复不参与 Office 测试的重跑判定。
 
-管理中心两端使用同一 x64 EXE，完整界面矩阵在宿主机执行；客机重点验证 x86 Office、载荷选择、维护及管理中心入口。仅出现客机特有问题时补做对应界面测试。
+管理中心两端使用同一 x64 EXE。涉及管理中心时，在宿主机验收受影响的界面和窗口尺寸。客机按变更范围检查 x86 Office、载荷选择、维护或管理中心入口。客机特有问题单独补测。
+
+两种独立标签栏配色及自定义快捷键由 `tests/tab-customization-runtime.ps1` 检查。固定 x86 执行器按 Word、Excel、PowerPoint 分别运行。宿主机配置好候选 DLL 后，先退出所有 Office 应用，再用 `-Architecture x64 -HostName Word` 等参数启动对应测试。脚本核对实际 DLL 哈希，屏幕取样只覆盖自有标签窗格，向已验证前台窗口发送键盘输入，并分别核对设置恢复和进程退出。
 
 管理中心提供独立的真实 WebView2 测试入口：
 
@@ -27,13 +33,19 @@ CDP 是否可用取决于实际 WebView2 运行时；客机 156.0.4314.50 未暴
 
 ## English
 
-Run the stages in order: offline checks → candidate installation and loaded identity → Word/Excel/PowerPoint lifecycle and actual saves → management-center channels, language and window sizes → repair, settings-preserving uninstall and reinstall → evidence and cleanup. Use real x64 Office on the host and real x86 Office on the VMware interactive desktop. File transfer or a session-0 process does not prove desktop acceptance.
+1. Before starting the release run, invoke `scripts/test-office-host-preflight.ps1` from the interactive host session. Resolve any listed Office or management-center process, including background instances. The check records PID, start time and session and leaves existing processes alone. Freeze one candidate and record the commit and EXE, ZIP and both DLL hashes. After host preflight, offline checks, x64 runtime checks and x86 guest preparation can proceed in parallel.
+2. For routine releases, record the new features, related behavior and affected Office apps, then select corresponding cases on both architectures. Shared tab or mixed-Office changes may affect all three apps. Still verify installation, payload selection and registration. Use `-Suite full` for major architecture changes or regressions spanning multiple subsystems. List out-of-scope and unrun cases separately from passes.
+3. The x86 runner checks Tools and the interactive desktop, then runs a short probe. It writes and reads a UTF-8 checkpoint and validates the guest evidence after transfer by length and SHA-256 before uploading the installer, ZIP and QA overlay. If the probe fails, diagnose the environment without starting Office or rebuilding the candidate.
+4. The runner stops waiting after two consecutive transfer errors, a missing guest heartbeat for 90 seconds by default, or the job deadline. The guest has separate stage deadlines. Keep the last real report and matching passed checkpoints. After recovery use `Collect` with the original ID first. If work remains, start a new job with the same candidate and `-ResumeFromJobId`. Reuse requires matching payloads, environment and stage inputs. Installation, registration and related stateful steps run as required by the selected suite.
+5. Match each required stage to its final evidence before publishing, then verify public assets and signatures. Website deployment, WinGet review and issue replies have their own results and do not trigger another Office run.
 
-Both machines use the same x64 management-center EXE. Run the full UI matrix on the host; focus guest testing on x86 Office, payload selection, maintenance and the management-center entry point. Add targeted guest UI tests for guest-specific problems.
+Both machines use the same x64 management-center EXE. When the center changes, test the affected UI and window sizes on the host. Select guest tests for x86 Office, payload selection, maintenance or center entry as the changes warrant. Add guest UI cases for guest-specific problems.
+
+Use `tests/tab-customization-runtime.ps1` for the two separate-panel palettes and configurable shortcuts. The fixed x86 runner tests Word, Excel, and PowerPoint separately. On the host, configure Office to load the candidate DLL, exit all Office apps, then run the test with arguments such as `-Architecture x64 -HostName Word`. The script checks the loaded module hash, samples pixels in the owned tab pane, sends keyboard input only to the verified foreground window, and checks preference restoration and process exit separately.
 
 Use the commands above for the installed management center. The test enables CDP on a temporary loopback port and isolates its WebView2 profile; shipping configuration keeps debugging off. It changes channels through actual controls, checks persisted preferences, tests English/Chinese and automatic language, resizes the native client area to 420×480, and checks boundaries, horizontal overflow and footer interception. Screenshots and failures are retained. Window closure and owned-process exit are separate checks. Playwright covers web content; Office COM, real dragging, native dialogs and process lifetime retain their own tests.
 
-Each run has a unique `jobId` and a `result.json` under the path above. Preflight records EXE/DLL hashes, Office architecture, PID/start time, session, unlocked desktop, DPI and sleep policy. The executor holds a wake request for the whole job and releases it in `finally`, restores preferences and language, and closes only owned windows. Failed runs and retests keep separate evidence. Missing prerequisites are `blocked`; driver/assertion failures are `failed`.
+Each run has a unique `jobId` and a `result.json` under the path above. Preflight records EXE/DLL hashes, Office architecture, PID/start time, session, unlocked desktop, DPI and sleep policy. The executor holds a wake request for the whole job and releases it in `finally`, restores preferences and language, and closes only owned windows. Failed runs and retests keep separate evidence. Missing prerequisites and explicitly identified input-driver blockers are `blocked`. Assertions and undiagnosed timeouts require investigation.
 
 CDP availability depends on the actual WebView2 runtime. Guest runtime 156.0.4314.50 did not expose the temporary debugging endpoint; use `tests/center-native-channel-runtime.ps1` as the native fallback. UIA discovers and reads controls; scoped keyboard input verifies preference changes only after hit-testing and foreground checks. `-LayoutOnly` checks geometry and displayed values and does not count as input acceptance. Select the window by PID, title and size, rather than the hidden Tauri resize window.
 

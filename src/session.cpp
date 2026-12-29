@@ -4,10 +4,12 @@
 #include "tab-color.h"
 #include "excel-input.h"
 #include "tab-menu.h"
+#include "tab-order.h"
 #include "rename-transition.h"
 #include <msopc.h>
 #include <xmllite.h>
 #include <cstring>
+#include <iterator>
 
 #pragma comment(lib, "xmllite.lib")
 
@@ -17,13 +19,14 @@
 class PaneChrome {
     HWND frame=nullptr;
     Ptr<ITabBinding> control;
+    bool side=false;
     static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR data){
         auto self=(PaneChrome*)data;
         auto keep=self->control;
         // Office may show its reserve frame while rebuilding a document view.
         // Keep that frame hidden before the show is committed, rather than
         // showing its title chrome and immediately hiding it again.
-        if(m==WM_WINDOWPOSCHANGING&&keep&&keep->NativeWindow()!=keep->OleWindow()&&windowlayout::reserveFrame(w,keep->OleWindow(),GetAncestor(keep->NativeWindow(),GA_ROOT),true)){
+        if(m==WM_WINDOWPOSCHANGING&&keep&&keep->NativeWindow()!=keep->OleWindow()&&windowlayout::reserveFrame(w,keep->OleWindow(),GetAncestor(keep->NativeWindow(),GA_ROOT),true,self->side)){
             auto pos=(WINDOWPOS*)b;
             if(pos->flags&SWP_SHOWWINDOW)pos->flags=(pos->flags&~SWP_SHOWWINDOW)|SWP_HIDEWINDOW;
         }
@@ -33,18 +36,18 @@ class PaneChrome {
     }
 public:
     ~PaneChrome(){detach();}
-    bool mounted()const{return frame&&IsWindow(frame)&&control&&windowlayout::reserveFrame(frame,control->OleWindow(),GetAncestor(control->NativeWindow(),GA_ROOT),true);}
+    bool mounted()const{return frame&&IsWindow(frame)&&control&&windowlayout::reserveFrame(frame,control->OleWindow(),GetAncestor(control->NativeWindow(),GA_ROOT),true,side);}
     HWND window()const{return frame;}
-    bool attach(ITabBinding* binding){
+    bool attach(ITabBinding* binding,bool sideDock){
         HWND h=windowlayout::paneFrame(binding->OleWindow(),GetAncestor(binding->NativeWindow(),GA_ROOT));
-        if(!h||!windowlayout::reserveFrame(h,binding->OleWindow(),GetAncestor(binding->NativeWindow(),GA_ROOT))){log(L"chrome.frameRejected");return false;}
+        if(!h||!windowlayout::reserveFrame(h,binding->OleWindow(),GetAncestor(binding->NativeWindow(),GA_ROOT),false,sideDock)){log(L"chrome.frameRejected");return false;}
         if(!SetWindowSubclass(h,proc,110,(DWORD_PTR)this)){log(L"chrome.subclassFailed",HRESULT_FROM_WIN32(GetLastError()));return false;}
-        control=Ptr<ITabBinding>(binding);frame=h;
+        side=sideDock;control=Ptr<ITabBinding>(binding);frame=h;
         if(!control->Mount(h)){log(L"chrome.mountFailed");detach();return false;}
         log(L"chrome.compactMounted");return true;
     }
     void layout(){if(frame&&control)control->Mount(frame);}
-    void detach(){if(frame&&IsWindow(frame)){RemoveWindowSubclass(frame,proc,110);if(control)control->Unmount();}frame=nullptr;control.reset();}
+    void detach(bool unmount=true){if(frame&&IsWindow(frame)){RemoveWindowSubclass(frame,proc,110);if(control&&unmount)control->Unmount();}frame=nullptr;control.reset();}
 };
 
 namespace {
@@ -52,6 +55,9 @@ constexpr UINT REFRESH=WM_APP+110;
 constexpr UINT NATIVE_CLOSE=WM_APP+111;
 constexpr UINT FRAME_CLOSE=WM_APP+112;
 constexpr UINT NEW_DOCUMENT=WM_APP+113;
+constexpr UINT TAB_SHORTCUT=WM_APP+114;
+constexpr UINT SIDEBAR_LAYOUT=WM_APP+115;
+constexpr UINT_PTR SIDEBAR_HOVER_TIMER=7;
 LRESULT CALLBACK sessionProc(HWND w,UINT m,WPARAM a,LPARAM b){
     auto s=(Session*)GetWindowLongPtrW(w,GWLP_USERDATA);
     if(s&&m==WM_TIMER&&a==6){try{auto keep=s->shared_from_this();if(s->mixed&&!s->stopped)s->mixed->tick(*s);}catch(...){log(L"mixed.tick.failed",E_FAIL);}return 0;}
@@ -59,10 +65,27 @@ LRESULT CALLBACK sessionProc(HWND w,UINT m,WPARAM a,LPARAM b){
     if(m==WM_NCCREATE){s=(Session*)((CREATESTRUCTW*)b)->lpCreateParams;SetWindowLongPtrW(w,GWLP_USERDATA,(LONG_PTR)s);}
     if(s&&m==FRAME_CLOSE){auto keep=s->shared_from_this();s->processFrameClose();return 0;}
     if(s&&m==NATIVE_CLOSE){auto keep=s->shared_from_this();s->nativeClose();return 0;}
+    if(s&&m==TAB_SHORTCUT){
+        try{auto keep=s->shared_from_this();s->processTabShortcut(reinterpret_cast<HWND>(b),(int)a);}
+        catch(...){log(L"session.shortcut.exception",E_FAIL);}
+        return 0;
+    }
+    if(s&&m==WM_TIMER&&a==SIDEBAR_HOVER_TIMER){
+        try{auto keep=s->shared_from_this();s->updateSidebarHover();}
+        catch(...){log(L"session.sidebarHover.exception",E_FAIL);}
+        return 0;
+    }
+    if(s&&m==SIDEBAR_LAYOUT){
+        auto keep=s->shared_from_this();
+        s->sidebarLayoutPending=false;
+        if(s->refreshing||s->executing||s->windowFrameBusy())s->defer();
+        else try{s->syncPanes();s->redraw();}catch(...){s->defer();}
+        return 0;
+    }
     if(s&&(m==NEW_DOCUMENT||(m==WM_TIMER&&a==5))){try{auto keep=s->shared_from_this();s->processCreate();}catch(...){log(L"session.create.exception",E_FAIL);}return 0;}
     if(s&&m==WM_TIMER&&a==3){auto keep=s->shared_from_this();s->nativeClose();return 0;}
     if(s&&m==WM_TIMER&&a==4){try{auto keep=s->shared_from_this();s->processWindowLayout();}catch(...){log(L"session.layout.exception",E_FAIL);}return 0;}
-    if(s&&(m==WM_TIMER||m==REFRESH)){if(m==REFRESH)s->refreshPending=false;if(m==WM_TIMER&&a==2)KillTimer(w,2);try{auto keep=s->shared_from_this();if(s->windowFrameBusy()||s->coordinatingWindows){SetTimer(w,2,80,nullptr);return 0;}if(s->refresh()){s->finishClose();}else if((s->executing||s->refreshing)&&m==WM_TIMER&&a==2)SetTimer(w,2,20,nullptr);}catch(...){log(L"session.refresh.exception",E_FAIL);}return 0;}
+    if(s&&(m==WM_TIMER||m==REFRESH)){if(m==REFRESH)s->refreshPending=false;if(m==WM_TIMER&&a==2)KillTimer(w,2);try{auto keep=s->shared_from_this();if(s->windowFrameBusy()||s->coordinatingWindows){SetTimer(w,2,80,nullptr);return 0;}if(s->refresh()){s->finishClose();s->processVisualSession();}else if((s->executing||s->refreshing)&&m==WM_TIMER&&a==2)SetTimer(w,2,20,nullptr);}catch(...){log(L"session.refresh.exception",E_FAIL);}return 0;}
     return DefWindowProcW(w,m,a,b);
 }
 struct Flag {bool& value;explicit Flag(bool& x):value(x){value=true;}~Flag(){value=false;}};
@@ -76,6 +99,7 @@ Session::Session(IDispatch* application,const std::wstring& root):app(applicatio
     else if(name.find(L"Word")!=std::wstring::npos)host=Host::Word;
     else throw ComError(E_NOTIMPL,L"Unsupported Office host");
     settings.root=storageRoot;settings.load();pollTheme(true);settingsStamp=storage::Store(storageRoot).stamp(L"settings.ini");
+    visualGroups.refresh(storage::Store(storageRoot));
 }
 Session::~Session(){stop();}
 void Session::start(){
@@ -94,9 +118,10 @@ void Session::start(){
     SetTimer(timer,1,750,nullptr);defer();log(L"session.started");runtimelog::recorder().flush();
 }
 void Session::stop(){
-    if(stopped)return;stopped=true;if(mixed)mixed->stop(*this);detachWindowObservers();
+    if(stopped)return;stopped=true;closeTabSearch();if(mixed)mixed->stop(*this);detachWindowObservers();
     try{flushPersistence(200);}catch(...){log(L"state.shutdown.flushFailed",E_FAIL);}
     queuedNewDocument=false;
+    pendingVisualDocument.reset();
     if(timer){KillTimer(timer,1);KillTimer(timer,2);KillTimer(timer,5);KillTimer(timer,6);DestroyWindow(timer);timer=nullptr;}
     if(sink)sink->detach();if(connection&&cookie)connection->Unadvise(cookie);cookie=0;connection.reset();sink.reset();
     restore();
@@ -111,7 +136,7 @@ void Session::event(DISPID id,DISPPARAMS* params){
         UINT index=(host==Host::Word||host==Host::Excel)?1:0;Var document;VariantCopyInd(&document.v,&params->rgvarg[index]);auto object=document.disp();
         auto path=prop(object.get(),L"Path").str().empty()?L"":prop(object.get(),L"FullName").str();
         if(!path.empty())for(auto& view:views)if(object&&object.as<IUnknown>().get()==view->document.as<IUnknown>().get()){
-            auto old=view->path;view->path=path;initializePreference(*view,false,old);}
+            auto old=view->path;view->path=path;initializePreference(*view,false,old);initializeVisualKey(*view,old);}
     }
     if(host==Host::PowerPoint&&id==2031&&params&&params->cArgs){
         Var value;VariantCopyInd(&value.v,&params->rgvarg[0]);auto closing=value.disp();
@@ -132,10 +157,11 @@ unsigned Session::groupForWindow(HWND root)const{
     if(root)root=GetAncestor(root,GA_ROOT);for(auto& v:views)if(v->hwnd==root)return v->groupId;return currentGroup();
 }
 unsigned Session::currentGroup()const{auto v=find(activeId);return v?v->groupId:1;}
-std::vector<std::shared_ptr<View>> Session::tabViews(HWND root)const{
+std::vector<std::shared_ptr<View>> Session::rawTabViews(HWND root)const{
     std::vector<std::shared_ptr<View>> mixedViews;if(mixed&&root&&mixed->members(*this,root,mixedViews))return mixedViews;
     unsigned group=root?groupForWindow(root):0;
-    std::vector<std::shared_ptr<View>> result;for(auto& v:views)if(!v->independent&&(!root||v->groupId==group))result.push_back(v);return result;
+    std::vector<std::shared_ptr<View>> result;for(auto& v:views)if(!v->independent&&(!root||v->groupId==group))result.push_back(v);
+    return result;
 }
 unsigned long long Session::activeTabId(HWND root)const{
     unsigned group=root?groupForWindow(root):currentGroup();
@@ -245,6 +271,7 @@ bool Session::refresh(){
             v->saved=call(doc.get(),L"Saved").boolean(true);v->readOnly=prop(doc.get(),L"ReadOnly").boolean();
             v->path=prop(doc.get(),L"Path").str().empty()?L"":prop(doc.get(),L"FullName").str();
             initializePreference(*v,isNew,oldPath);
+            initializeVisualKey(*v,oldPath);
             if(isNew)logEvent(L"view.discovered",{{"viewId",(long long)v->id},{"hwnd",(long long)(UINT_PTR)v->hwnd},{"group",v->groupId},{"saved",v->saved},{"readOnly",v->readOnly},{"hasPath",!v->path.empty()},{"dpi",dpi(v->hwnd)}});
             if(std::none_of(discovered.begin(),discovered.end(),[&](auto& x){return (h&&x->hwnd==h)||x->identity.get()==ident.get();}))discovered.push_back(v);
         };
@@ -298,13 +325,34 @@ bool Session::refresh(){
             auto previous=find(activeTabId(candidate->hwnd));if(allMinimized&&previous)found=previous->id;
         }
         setActiveView(found);
+        refreshWordWorkspace();
         syncPanes();syncWindowObservers();updateTaskbar();if(visualChanged)redraw();failures=0;return true;
     }catch(const ComError& e){lastError=e.hr;lastOperation=L"refresh.rejected";if(++failures==1||failures%80==0)log((L"refresh.rejected."+e.where).c_str(),e.hr);return false;}
     catch(...){log(L"refresh.exception",E_FAIL);return false;}
 }
 void Session::syncPanes(){
     if(!factory||stopped)return;
-    for(auto it=panes.begin();it!=panes.end();){if(!find(it->viewId)){if(it->control)it->control->Bind(nullptr,nullptr);it->chrome.reset();if(it->control)it->control->Unmount();try{call(it->office.get(),L"Delete",DISPATCH_METHOD);}catch(...){}it=panes.erase(it);}else ++it;}
+    const bool side=tablayout::sideDock(settings.position);
+    const bool collapsed=side&&sidebarCollapsed,autoReveal=collapsed&&settings.sidebarEdgeReveal;
+    if(timer){
+        if(autoReveal)SetTimer(timer,SIDEBAR_HOVER_TIMER,32,nullptr);
+        else{KillTimer(timer,SIDEBAR_HOVER_TIMER);sidebarRevealRoot=sidebarHoverRoot=nullptr;sidebarHoverSince=0;}
+    }
+    const wchar_t* extent=side?L"Width":L"Height";
+    for(auto it=panes.begin();it!=panes.end();){
+        const bool hasView=static_cast<bool>(find(it->viewId));
+        if(hasView&&it->dockPosition==settings.position){++it;continue;}
+        if(hasView){
+            // A visible, locked Office pane can keep its old dock even after the
+            // position property is set. Create the replacement in the new dock.
+            try{call(it->office.get(),L"Delete",DISPATCH_METHOD);}
+            catch(const ComError& e){log(L"pane.redock.failed",e.hr);++it;continue;}
+        }
+        it->chrome.reset();
+        if(it->control){it->control->Unmount();it->control->Bind(nullptr,nullptr);}
+        if(!hasView)try{call(it->office.get(),L"Delete",DISPATCH_METHOD);}catch(...){}
+        it=panes.erase(it);
+    }
     for(auto& v:views){
         auto it=std::find_if(panes.begin(),panes.end(),[&](auto& p){return p.viewId==v->id;});
         if(it==panes.end()){
@@ -318,14 +366,18 @@ void Session::syncPanes(){
                 auto content=call(p.office.get(),L"ContentControl").disp();p.control=content.as<ITabBinding>();
                 if(!p.control)throw ComError(E_NOINTERFACE,L"TabBinding");
                 p.control->Bind(this,v->hwnd);put(p.office.get(),L"DockPosition",Var((long)settings.position));
+                p.dockPosition=settings.position;
                 put(p.office.get(),L"DockPositionRestrict",Var(1L));
-                p.requestedHeight=MulDiv(32,dpi(v->hwnd),96);put(p.office.get(),L"Height",Var(p.requestedHeight));
+                p.requestedExtent=MulDiv(side?currentSidebarWidth():tablayout::rowHeight,dpi(v->hwnd),96);
+                put(p.office.get(),extent,Var(p.requestedExtent));
                 panes.push_back(std::move(p));log(L"pane.created");it=panes.end()-1;
             }catch(const ComError& e){log(L"pane.create.failed",e.hr);continue;}
         }
         try{
-            bool show=showTabs(v->hwnd);
-            if(prop(it->office.get(),L"Visible").boolean()!=show)put(it->office.get(),L"Visible",Var(show));
+            if(it->dockPosition!=settings.position)continue;
+            const bool show=showTabs(v->hwnd),reserve=show&&(!collapsed||(host==Host::PowerPoint&&!valid(v->hwnd)));
+            if(collapsed&&it->chrome){it->chrome->detach(false);it->chrome.reset();}
+            if(prop(it->office.get(),L"Visible").boolean()!=reserve)put(it->office.get(),L"Visible",Var(reserve));
             // PowerPoint does not expose DocumentWindow.Hwnd. CreateCTP binds
             // this exact COM window; its own OLE ancestry gives an unambiguous
             // root without caption matching or touching another add-in's pane.
@@ -333,31 +385,114 @@ void Session::syncPanes(){
                 HWND root=GetAncestor(it->control->OleWindow(),GA_ROOT);
                 if(valid(root)){v->hwnd=root;GetWindowPlacement(root,&v->original);it->control->Bind(this,root);}
             }
+            if(collapsed){
+                it->sidebarOpening=false;
+                const bool flyout=autoReveal&&sidebarRevealRoot==v->hwnd;
+                if(!show||(autoReveal&&!flyout)||!it->control->MountSidebarOverlay(flyout,flyout))
+                    it->control->HideSidebarOverlay(show&&autoReveal&&!flyout);
+                continue;
+            }
             // Height includes Office's title chrome, and is in pixels. Measure the actual
             // ActiveX content after showing instead of assuming a fixed chrome height.
             HWND control=it->control->NativeWindow();
-            if(it->chrome&&!it->chrome->mounted()){it->chrome.reset();it->requestedHeight=0;}
-            if(show&&control&&!it->chrome){auto chrome=std::make_shared<PaneChrome>();if(chrome->attach(it->control.get())){it->chrome=chrome;it->requestedHeight=0;}}
+            if(it->chrome&&!it->chrome->mounted()){it->chrome.reset();it->requestedExtent=0;}
+            if(show&&control&&!it->chrome){auto chrome=std::make_shared<PaneChrome>();if(chrome->attach(it->control.get(),side)){it->chrome=chrome;it->requestedExtent=0;}}
             // OLE activation and Office's parent hierarchy arrive asynchronously.
             // Retry briefly during initialization; do not wait for the idle timer.
             if(show&&!it->chrome&&it->initAttempts<50){it->initAttempts++;SetTimer(timer,2,20,nullptr);}
             else if(it->chrome)it->initAttempts=0;
+            if(!show||it->chrome||it->initAttempts>=50)it->sidebarOpening=false;
             if(show&&control){
                 // OLE may be parked in a 50x50 host during Office activation.
                 // Its transient width must not shrink the requested tab height.
                 RECT bounds{};
                 {windowlayout::PhysicalCoordinates physical;GetClientRect(v->hwnd,&bounds);}
-                long desired=MulDiv(tablayout::rowHeight*tabRows(v->hwnd,bounds.right-bounds.left),dpi(v->hwnd),96);
+                long desired=MulDiv(side?currentSidebarWidth():tablayout::rowHeight*tabRows(v->hwnd,bounds.right-bounds.left),dpi(v->hwnd),96);
                 // Respect an Office minimum instead of repeatedly fighting it.
-                if(it->requestedHeight!=desired){put(it->office.get(),L"Height",Var(desired));it->requestedHeight=desired;}
+                if(it->requestedExtent!=desired){put(it->office.get(),extent,Var(desired));it->requestedExtent=desired;}
             }
             if(it->chrome)it->chrome->layout();
-            HWND display=it->control->NativeWindow();bool displayReady=show&&(display==it->control->OleWindow()||(it->chrome&&it->chrome->mounted()));
+            HWND display=it->control->NativeWindow();bool displayReady=show&&(display==it->control->OleWindow()||it->sidebarOpening||(it->chrome&&it->chrome->mounted()));
             if(display&&((GetWindowLongPtrW(display,GWL_STYLE)&WS_VISIBLE)!=0)!=displayReady)diagnostic::show(display,displayReady?SW_SHOWNOACTIVATE:SW_HIDE);
         }catch(...){}
     }
 }
 void Session::redraw(){for(auto& p:panes)if(p.control){HWND h=p.control->NativeWindow();if(h)InvalidateRect(h,nullptr,FALSE);}}
+void Session::toggleSidebar(){
+    if(stopped||!tablayout::sideDock(settings.position))return;
+    sidebarCollapsed=!sidebarCollapsed;
+    sidebarRevealRoot=sidebarHoverRoot=nullptr;sidebarHoverSince=0;
+    if(!sidebarCollapsed){
+        const auto foreground=GetForegroundWindow();
+        for(auto& pane:panes)if(pane.control){
+            const auto view=find(pane.viewId);
+            if(view&&view->hwnd==foreground&&showTabs(foreground)){
+                // Paint the sidebar in place while Office restores the reserved column.
+                pane.sidebarOpening=pane.control->MountSidebarOverlay(true,false);
+                if(pane.sidebarOpening){
+                    pane.initAttempts=0;
+                    RedrawWindow(pane.control->NativeWindow(),nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN);
+                }
+                break;
+            }
+        }
+    }
+    requestSidebarLayout();
+}
+void Session::requestSidebarLayout(){
+    if(stopped||sidebarLayoutPending)return;
+    sidebarLayoutPending=timer&&PostMessageW(timer,SIDEBAR_LAYOUT,0,0)!=FALSE;
+    if(!sidebarLayoutPending)defer();
+}
+void Session::updateSidebarHover(){
+    if(stopped||refreshing||executing||frameDialogActive||windowFrameBusy()||
+       !sidebarCollapsed||!settings.sidebarEdgeReveal||!tablayout::sideDock(settings.position))return;
+    windowlayout::PhysicalCoordinates coordinates;
+    const auto foreground=GetForegroundWindow();
+    if(foreground&&foreground==tabSearchWindow()&&GetWindow(foreground,GW_OWNER)==sidebarRevealRoot)return;
+    HWND wanted=nullptr;
+    POINT mouse{};
+    if(foreground&&IsWindowEnabled(foreground)&&showTabs(foreground)&&GetCursorPos(&mouse)){
+        GUITHREADINFO input{sizeof(input)};
+        GetGUIThreadInfo(GetCurrentThreadId(),&input);
+        const bool interacting=input.hwndCapture||(input.flags&(GUI_INMENUMODE|GUI_INMOVESIZE|GUI_POPUPMENUMODE));
+        const bool ownWindow=GetAncestor(WindowFromPoint(mouse),GA_ROOT)==foreground;
+        if(ownWindow&&!interacting&&!(GetAsyncKeyState(VK_LBUTTON)&0x8000)){
+            RECT bounds{};
+            if(GetClientRect(foreground,&bounds)){
+                MapWindowPoints(foreground,nullptr,(POINT*)&bounds,2);
+                constexpr int revealEdgeDip=16;
+                const int scale=dpi(foreground),edge=MulDiv(revealEdgeDip,scale,96);
+                const bool atEdge=PtInRect(&bounds,mouse)&&(settings.position==0?mouse.x<bounds.left+edge:mouse.x>=bounds.right-edge);
+                if(atEdge&&windowlayout::sidebarWorkArea(foreground,MulDiv(96,scale,96),bounds)){
+                    MapWindowPoints(foreground,nullptr,(POINT*)&bounds,2);
+                    if(PtInRect(&bounds,mouse)&&!excelEditing())wanted=foreground;
+                }
+            }
+        }
+        if(sidebarRevealRoot==foreground){
+            for(const auto& pane:panes)if(pane.control){
+                const auto display=pane.control->NativeWindow();
+                RECT bounds{};
+                if(display&&GetAncestor(display,GA_ROOT)==foreground&&IsWindowVisible(display)&&GetWindowRect(display,&bounds)&&
+                   (interacting||(ownWindow&&PtInRect(&bounds,mouse)))){wanted=foreground;break;}
+            }
+        }
+    }
+    if(wanted==sidebarRevealRoot){sidebarHoverRoot=wanted;sidebarHoverSince=0;return;}
+    const auto now=GetTickCount64();
+    if(wanted!=sidebarHoverRoot||!sidebarHoverSince){sidebarHoverRoot=wanted;sidebarHoverSince=now;}
+    if((sidebarRevealRoot&&sidebarRevealRoot!=foreground)||now-sidebarHoverSince>=(wanted?95:170)){
+        const auto previous=sidebarRevealRoot;
+        sidebarRevealRoot=wanted;sidebarHoverSince=0;
+        for(auto& pane:panes)if(pane.control){
+            const auto view=find(pane.viewId);
+            if(!view)continue;
+            if(view->hwnd==previous)pane.control->HideSidebarOverlay(previous==foreground);
+            if(view->hwnd==wanted&&!pane.control->MountSidebarOverlay(true,true))sidebarRevealRoot=nullptr;
+        }
+    }
+}
 void Session::report(const ComError& e){lastError=e.hr;lastOperation=L"command.failed."+e.where;log((L"command.rejected."+e.where).c_str(),e.hr);if(FAILED(e.detail))log(L"command.officeException",e.detail);defer();}
 void Session::align(const std::shared_ptr<View>& target,const std::shared_ptr<View>& source){
     if(!target||!source||target->independent||source->independent||target->groupId!=source->groupId||source->hwnd==target->hwnd||!valid(source->hwnd)||!valid(target->hwnd))return;
@@ -371,8 +506,37 @@ bool Session::excelEditing()const{
     for(auto& view:views)if(valid(view->hwnd))return excelinput::editing(view->hwnd);
     return false;
 }
+bool Session::queueTabShortcut(HWND root,int shortcut,bool repeated){
+    if(stopped||executing||refreshing||frameDialogActive||windowFrameBusy()||!timer)return false;
+    const bool sidebar=shortcut&&shortcut==settings.shortcutSidebar&&tablayout::sideDock(settings.position)&&showTabs(root);
+    if(!shortcut||(!sidebar&&shortcut!=settings.shortcutNext&&shortcut!=settings.shortcutPrevious&&shortcut!=settings.shortcutToggle&&shortcut!=settings.shortcutSearch))return false;
+    if(GetForegroundWindow()!=root||!IsWindowEnabled(root))return false;
+    if(std::none_of(views.begin(),views.end(),[root](const auto& view){return !view->independent&&view->hwnd==root;}))return false;
+    if(host==Host::Excel&&excelinput::mode(root)!=0)return false;
+    return repeated||PostMessageW(timer,TAB_SHORTCUT,shortcut,reinterpret_cast<LPARAM>(root))!=FALSE;
+}
+void Session::processTabShortcut(HWND root,int shortcut){
+    if(stopped||executing||refreshing||frameDialogActive||windowFrameBusy()||GetForegroundWindow()!=root||!valid(root)||!IsWindowEnabled(root))return;
+    if(host==Host::Excel&&excelinput::mode(root)!=0)return;
+    if(!shortcut)return;
+    auto selected=displayedTabId(root);
+    if(!selected)return;
+    if(shortcut==settings.shortcutToggle){toggleVisible();return;}
+    if(shortcut==settings.shortcutSearch){searchTabs(root);return;}
+    if(shortcut==settings.shortcutSidebar&&showTabs(root)){toggleSidebar();return;}
+    if(!showTabs(root)||(shortcut!=settings.shortcutNext&&shortcut!=settings.shortcutPrevious))return;
+    auto tabs=tabViews(root);
+    if(tabs.size()<2)return;
+    auto current=std::find_if(tabs.begin(),tabs.end(),[selected](const auto& view){return view->id==selected;});
+    if(current==tabs.end())return;
+    size_t index=static_cast<size_t>(current-tabs.begin());
+    activate(tabs[(index+(shortcut==settings.shortcutNext?1:tabs.size()-1))%tabs.size()]->id,root);
+}
 void Session::activate(unsigned long long id,HWND owner){
-    if(id&mixedoffice::remoteBit){if(mixed)mixed->request(*this,id,mixedoffice::Activate,owner);return;}
+    if(id&mixedoffice::remoteBit){
+        if(mixed&&mixed->request(*this,id,mixedoffice::Activate,owner))if(auto target=find(id))expandVisualTab(*target);
+        return;
+    }
     diagnostic::Scope cause(diagnostic::Tab);
     logEvent(L"tab.activate.request",{{"viewId",(long long)id},{"activeId",(long long)activeId},{"frameBusy",windowFrameBusy()}});
     auto keep=shared_from_this();if(stopped||executing)return;auto target=find(id);if(!target)return;
@@ -409,6 +573,7 @@ void Session::activate(unsigned long long id,HWND owner){
         if(queuedLayoutRoot){cancelLayoutDiagnostic(2);queuedLayoutRoot=nullptr;queuedLayoutCommand=false;queuedLayoutMinimize=false;if(timer)KillTimer(timer,4);}
     }catch(const ComError& e){report(e);}
     refresh();auto current=find(id);
+    if(current&&activeId==id)expandVisualTab(*current);
     if(current){HWND previous=operatingRoot;operatingRoot=current->hwnd;try{rootLayoutChanged(current->hwnd);}catch(...){operatingRoot=previous;throw;}operatingRoot=previous;}
 }
 bool Session::close(unsigned long long id,bool fromFrame){
@@ -676,14 +841,24 @@ bool moveSavedFile(const std::wstring& oldPath, const std::wstring& newPath,
 
 documentrename::Result Session::renameFile(unsigned long long id, const std::wstring& name) {
     using documentrename::Result;
-    auto keep = shared_from_this();
     auto view = find(id);
-    if (stopped || executing || refreshing || pendingCloseId || windowFrameBusy() || !view ||
-        view->readOnly || !storage::localFile(view->path) || excelEditing()) return Result::failed;
+    if (!view) return Result::failed;
     const auto oldPath = view->path;
     const auto extension = documentrename::extension(oldPath);
     if (!documentrename::validStem(name, extension)) return Result::failed;
-    const auto newPath = documentrename::target(oldPath, name);
+    return relocateDocument(id, oldPath, documentrename::target(oldPath, name));
+}
+
+documentrename::Result Session::relocateDocument(unsigned long long id, const std::wstring& oldPath,
+        const std::wstring& newPath, visualgroups::Id visualGroup) {
+    using documentrename::Result;
+    auto keep = shared_from_this();
+    auto view = find(id);
+    if (stopped || executing || refreshing || pendingCloseId || windowFrameBusy() || !view ||
+        view->remote || !view->document || view->path != oldPath || view->readOnly ||
+        !storage::localFile(oldPath) || !storage::localFile(newPath) || excelEditing()) return Result::failed;
+    if (visualGroup && (view->mixedGroup || view->locked || visualGroups.group(view->visualKey) != visualGroup))
+        return Result::failed;
     if (newPath == oldPath) return Result::renamed;
     if (storage::normalize(newPath) == storage::normalize(oldPath)) return Result::failed;
     if (GetFileAttributesW(newPath.c_str()) != INVALID_FILE_ATTRIBUTES ||
@@ -700,7 +875,7 @@ documentrename::Result Session::renameFile(unsigned long long id, const std::wst
             call(document.get(), L"ReadOnly").boolean()) return Result::failed;
         auto windows = call(document.get(), L"Windows").disp();
         if (call(windows.get(), L"Count").number() != 1) return Result::failed;
-        const bool pptx = host == Host::PowerPoint && documentrename::isPptx(oldPath);
+        const bool pptx = !visualGroup && host == Host::PowerPoint && documentrename::isPptx(oldPath);
         const auto format = pptx ? presentationFormat(oldPath) : PresentationFormat::unknown;
         if (pptx && format == PresentationFormat::unknown) return Result::failed;
 
@@ -715,7 +890,10 @@ documentrename::Result Session::renameFile(unsigned long long id, const std::wst
                 host == Host::Excel ? L"Workbooks" : L"Presentations").disp();
             // Save the live document in its current format and directory. Office
             // never receives the requested destination as a path to write.
-            if (!call(document.get(), L"Saved").boolean()) call(document.get(), L"Save", DISPATCH_METHOD);
+            if (!call(document.get(), L"Saved").boolean()) {
+                if (visualGroup) return Result::failed;
+                call(document.get(), L"Save", DISPATCH_METHOD);
+            }
             if (call(document.get(), L"FullName").str() != oldPath ||
                 !call(document.get(), L"Saved").boolean() ||
                 call(windows.get(), L"Count").number() != 1) return Result::failed;
@@ -741,10 +919,23 @@ documentrename::Result Session::renameFile(unsigned long long id, const std::wst
                     return Result::failed; // A BeforeClose handler can cancel without a COM error.
             }
 
-            const bool moved = moveSavedFile(oldPath, newPath, stamp);
+            bool moved = moveSavedFile(oldPath, newPath, stamp);
+            bool groupUpdated = true;
+            if (moved && visualGroup) {
+                const auto appHost = static_cast<unsigned>(host);
+                const auto key = visualgroups::documentKey(appHost, newPath);
+                groupUpdated = visualGroups.commit(storage::Store(storageRoot), [&](auto& workspace) {
+                    if (workspace.group(view->visualKey) != visualGroup ||
+                        !workspace.propagate(view->visualKey, key, true)) return false;
+                    const auto group = workspace.find(visualGroup);
+                    return group && (group->pin == visualgroups::Pin::none ||
+                        workspace.rememberPinnedFile(key, appHost, newPath));
+                });
+                if (!groupUpdated && moveSavedFile(newPath, oldPath, stamp)) moved = false;
+            }
             const auto& path = moved ? newPath : oldPath;
             if (moved) {
-                result = Result::reopenFailed;
+                result = groupUpdated ? Result::reopenFailed : Result::groupUpdateFailed;
                 view->path = newPath;
                 persistView(*view);
             }
@@ -757,7 +948,7 @@ documentrename::Result Session::renameFile(unsigned long long id, const std::wst
                 auto reopened = call(documents.get(), L"Open", DISPATCH_METHOD, {Var(path)}).disp();
                 if (reopened && storage::normalize(call(reopened.get(), L"FullName").str()) == storage::normalize(path)) {
                     reopenedPath = path;
-                    if (moved) result = Result::renamed;
+                    if (moved && groupUpdated) result = Result::renamed;
                 }
             }
         }
@@ -788,10 +979,14 @@ documentrename::Result Session::renameFile(unsigned long long id, const std::wst
     logEvent(L"document.rename.result", {{"viewId", (long long)id}, {"result", (int)result}});
     return result;
 }
-void Session::create(bool independent,HWND owner){
+void Session::create(bool independent,HWND owner,visualgroups::Id visualGroup){
     logEvent(L"document.new.request",{{"independent",independent},{"activeId",(long long)activeId}});
-    if(stopped||executing||queuedNewDocument||!timer)return;
+    if(stopped||executing||queuedNewDocument||(visualGroup&&pendingVisualDocument)||!timer)return;
     queuedNewGroup=independent?0:(owner?groupForWindow(owner):currentGroup());
+    queuedVisualGroup=visualGroup;
+    queuedVisualRoot=0;
+    if(visualGroup)for(const auto& view:views)
+        if(view->hwnd==GetAncestor(owner,GA_ROOT)){queuedVisualRoot=view->id;break;}
     queuedNewDocument=true;
     // Do not run native Office commands on the tab child's mouse-message
     // stack. Office must regain its normal document command/UI context first.
@@ -804,13 +999,25 @@ void Session::processCreate(){
         if(timer)SetTimer(timer,5,30,nullptr);return;
     }
     auto keep=shared_from_this();unsigned group=queuedNewGroup;queuedNewDocument=false;
+    const auto visualGroup=queuedVisualGroup;
+    const auto anchor=find(queuedVisualRoot);
+    if(visualGroup&&(!anchor||!visualProjection(rawTabViews(anchor->hwnd)).find(visualGroup)||excelEditing()))return;
     try{
         Flag busy(executing),newCommand(creating);
         pendingNewDocument=true;pendingNewSince=GetTickCount64();newDocumentGroup=group;
-        auto bars=call(app.get(),L"CommandBars").disp();
-        call(bars.get(),L"ExecuteMso",DISPATCH_METHOD,{Var(std::wstring(L"FileNewDefault"))});
+        if(visualGroup){
+            auto docs=call(app.get(),host==Host::Word?L"Documents":host==Host::Excel?L"Workbooks":L"Presentations").disp();
+            pendingVisualDocument=call(docs.get(),L"Add",DISPATCH_METHOD).disp().as<IUnknown>();
+            pendingVisualGroup=visualGroup;
+            pendingVisualRoot=anchor->id;
+            pendingVisualMixed=anchor->mixedGroup;
+            pendingVisualSince=GetTickCount64();
+        }else{
+            auto bars=call(app.get(),L"CommandBars").disp();
+            call(bars.get(),L"ExecuteMso",DISPATCH_METHOD,{Var(std::wstring(L"FileNewDefault"))});
+        }
     }catch(const ComError& e){pendingNewDocument=false;report(e);}
-    refresh();
+    if(refresh())processVisualSession();
 }
 void Session::open(){log(L"document.open.request");auto keep=shared_from_this();if(stopped||executing)return;try{Flag busy(executing);auto b=call(app.get(),L"CommandBars").disp();call(b.get(),L"ExecuteMso",DISPATCH_METHOD,{Var(std::wstring(L"FileOpen"))});}catch(const ComError& e){report(e);}refresh();}
 void Session::batchClose(std::vector<unsigned long long> ids,bool fromFrame){
@@ -822,14 +1029,65 @@ void Session::batchClose(std::vector<unsigned long long> ids,bool fromFrame){
     }frameBatch=false;
 }
 void Session::saveAll(HWND owner){auto keep=shared_from_this();auto active=find(activeId);if(!owner&&active)owner=active->hwnd;if(mixed&&mixed->contains(owner)){lastError=E_NOTIMPL;MessageBoxW(owner,tr(L"混合标签组暂不支持批量保存或关闭。请逐个处理文档。"),L"openOfficeTab",MB_OK|MB_ICONINFORMATION);return;}std::vector<unsigned long long> ids;std::vector<IUnknown*> docs;for(auto& v:tabViews(owner)){auto i=v->document.as<IUnknown>();if(std::find(docs.begin(),docs.end(),i.get())==docs.end()){docs.push_back(i.get());if(!v->saved)ids.push_back(v->id);}}for(auto id:ids)if(!save(id))break;}
-void Session::reorder(unsigned long long from,unsigned long long to){auto source=find(from);auto target=find(to);if((source&&source->mixedGroup)||(target&&target->mixedGroup)){if(mixed)mixed->reorder(*this,from,to);return;}logEvent(L"tab.reorder.request",{{"viewId",(long long)from},{"targetId",(long long)to}});auto a=std::find_if(views.begin(),views.end(),[&](auto& v){return v->id==from;});auto b=std::find_if(views.begin(),views.end(),[&](auto& v){return v->id==to;});if(a==views.end()||b==views.end())return;auto v=*a;size_t index=(size_t)(b-views.begin());views.erase(a);views.insert(views.begin()+index,v);redraw();}
+void Session::reorder(unsigned long long from,unsigned long long to,int edge){
+    if(from==to)return;
+    auto source=find(from);
+    auto target=find(to);
+    if((source&&source->mixedGroup)||(target&&target->mixedGroup)){
+        if(mixed)mixed->reorder(*this,from,to,edge);
+        return;
+    }
+    logEvent(L"tab.reorder.request",{{"viewId",(long long)from},{"targetId",(long long)to}});
+    auto a=std::find(views.begin(),views.end(),source);
+    auto b=std::find(views.begin(),views.end(),target);
+    if(a==views.end()||b==views.end())return;
+    auto index=b-views.begin();
+    if(edge){
+        if(a<b)--index;
+        if(edge>0)++index;
+    }
+    views.erase(a);
+    views.insert(views.begin()+index,source);
+    redraw();
+}
+void Session::sortTabsByName(unsigned long long id,HWND owner){
+    auto clicked=find(id);
+    if(stopped||!clicked||clicked->independent)return;
+    auto root=owner?GetAncestor(owner,GA_ROOT):clicked->hwnd;
+    std::vector<visualgroups::DocumentKey> ranked;
+    for(const auto& tab:rawTabViews(root))
+        if(visualGroups.position(tab->visualKey))ranked.push_back(tab->visualKey);
+    if(!ranked.empty()&&!editVisualGroups(root,[&](visualgroups::Workspace& workspace){
+        workspace.resetOrder(ranked);return true;
+    }))return;
+    if(clicked->mixedGroup){
+        if(mixed)mixed->sortByName(*this,root,clicked->mixedGroup);
+        return;
+    }
+    auto inGroup=[&](const auto& view){
+        return !view->independent&&!view->mixedGroup&&view->groupId==clicked->groupId;
+    };
+    std::vector<std::shared_ptr<View>> ordered;
+    std::copy_if(views.begin(),views.end(),std::back_inserter(ordered),inGroup);
+    if(ordered.size()<2)return;
+    std::stable_sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){
+        return taborder::fileNameLess(a->title,b->title);
+    });
+    auto next=ordered.begin();
+    for(auto& view:views)if(inGroup(view))view=*next++;
+    redraw();
+}
 void Session::restoreView(View& v){
     if(valid(v.hwnd)){
         if(v.taskbarRemoved&&taskbar)taskbar->AddTab(v.hwnd);
         if(v.moved&&windowlayout::matches(v.hwnd,v.applied,v.appliedBounds))windowlayout::apply(v.hwnd,v.original,v.originalBounds);
     }v.taskbarRemoved=false;v.moved=false;
 }
-void Session::restore(){if(mixed)mixed->stop(*this);restoreWindowMasks();bool previous=coordinatingWindows;coordinatingWindows=true;groupSlots.clear();for(auto& v:views)restoreView(*v);coordinatingWindows=previous;log(L"windows.restored");}
+void Session::restore(bool suspendAutomaticMixing){
+    if(suspendAutomaticMixing)for(auto& v:views)v->autoMixedExcluded=true;
+    if(mixed)mixed->stop(*this);
+    restoreWindowMasks();bool previous=coordinatingWindows;coordinatingWindows=true;groupSlots.clear();for(auto& v:views)restoreView(*v);coordinatingWindows=previous;log(L"windows.restored");
+}
 void Session::updateTaskbar(){
     if(!taskbar)return;
     // Office can register a window again after activation, or after Explorer
@@ -851,16 +1109,16 @@ void Session::updateTaskbar(){
 }
 void Session::toggleGroup(){settings.synchronize();settings.group=!settings.group;if(!settings.group)restore();changed();}
 void Session::toggleVisible(){settings.visible=!settings.visible;if(!settings.visible)restore();changed();}
-void Session::changed(){logEvent(L"settings.changed",{{"visible",settings.visible},{"grouped",settings.group},{"width",settings.tabWidth},{"theme",settings.themeMode},{"language",settings.language}});settings.save();for(auto& p:panes)try{put(p.office.get(),L"DockPosition",Var((long)settings.position));}catch(...){}syncPanes();updateTaskbar();redraw();}
+void Session::changed(){logEvent(L"settings.changed",{{"visible",settings.visible},{"grouped",settings.group},{"width",settings.tabWidth},{"theme",settings.themeMode},{"language",settings.language}});settings.save();syncPanes();updateTaskbar();redraw();}
 bool Session::recover(){
     auto keep=shared_from_this();if(stopped||executing||refreshing)return false;
-    settings.visible=true;settings.autoHide=false;restore();
+    settings.visible=true;settings.autoHide=false;restore(true);
     // Rebuild only our own panes, retaining documents, membership and order.
     for(auto& p:panes){if(p.control)p.control->Bind(nullptr,nullptr);p.chrome.reset();if(p.control)p.control->Unmount();try{call(p.office.get(),L"Delete",DISPATCH_METHOD);}catch(const ComError& e){report(e);}}
     panes.clear();settings.save();bool ok=refresh();lastOperation=ok?L"recovery.completed":L"recovery.deferred";if(ok)lastError=S_OK;defer();return ok;
 }
 std::wstring Session::state()const{
-    std::wstring r=L"{\"version\":\"0.3.0\",\"host\":"+json(hostName(host))+L",\"style\":"+json(settings.barStyle==1?L"open":L"browser")+L",\"activeId\":"+std::to_wstring(activeId)+L",\"activeTabId\":"+std::to_wstring(activeTabId())+L",\"tabCount\":"+std::to_wstring(tabViews().size())+L",\"visible\":"+(settings.visible?L"true":L"false")+L",\"group\":"+(settings.group?L"true":L"false")+L",\"panes\":"+std::to_wstring(panes.size())+L",\"views\":[";
+    std::wstring r=L"{\"version\":\"0.4.0\",\"host\":"+json(hostName(host))+L",\"style\":"+json(settings.barStyle==1?L"open":L"browser")+L",\"activeId\":"+std::to_wstring(activeId)+L",\"activeTabId\":"+std::to_wstring(activeTabId())+L",\"tabCount\":"+std::to_wstring(tabViews().size())+L",\"visible\":"+(settings.visible?L"true":L"false")+L",\"group\":"+(settings.group?L"true":L"false")+L",\"panes\":"+std::to_wstring(panes.size())+L",\"views\":[";
     for(size_t i=0;i<views.size();i++){auto& v=views[i];if(i)r+=L",";r+=L"{\"id\":"+std::to_wstring(v->id)+L",\"hwnd\":"+std::to_wstring((UINT_PTR)v->hwnd)+L",\"title\":"+json(v->title)+L",\"groupId\":"+std::to_wstring(v->groupId)+L",\"saved\":"+(v->saved?L"true":L"false")+L",\"readOnly\":"+(v->readOnly?L"true":L"false")+L",\"locked\":"+(v->locked?L"true":L"false")+L",\"independent\":"+(v->independent?L"true":L"false")+L",\"taskbarRemoved\":"+(v->taskbarRemoved?L"true":L"false")+L",\"manualTabWidth\":"+std::to_wstring(v->manualTabWidth)+L",\"moved\":"+(v->moved?L"true":L"false")+L"}";}
     r+=L"],\"mixedTabs\":[";
     auto current=find(activeId);bool firstMixed=true;
@@ -877,32 +1135,41 @@ std::wstring Session::state()const{
 }
 void Session::menu(HWND owner,unsigned long long id,POINT pt){
     auto keep=shared_from_this();auto v=find(id);if(!v)return;
+    VisualMenu visual;
     if(v->mixedGroup){
         tabmenu::Menu menu(owner,host,darkMode(),language());
         menu.add(menu.handle(),1,tr(L"切换到此文档"));menu.add(menu.handle(),5,tr(L"关闭当前标签"),tabmenu::Glyph::close,!v->locked);
         menu.add(menu.handle(),2,tr(L"保存"),tabmenu::Glyph::save,!(id&mixedoffice::remoteBit)&&!v->readOnly);
         menu.add(menu.handle(),20,tr(L"重命名文件…"),tabmenu::Glyph::rename,!(id&mixedoffice::remoteBit)&&!v->readOnly&&storage::localFile(v->path));
-        menu.add(menu.handle(),61,tr(L"混合 Office 标签组（实验）…"),tabmenu::Glyph::stack);
+        menu.add(menu.handle(),tabmenu::sortGroupByNameId,tr(L"本组按文件名排序"),tabmenu::Glyph::none,tabViews(GetAncestor(owner,GA_ROOT)).size()>1);
+        menu.add(menu.handle(),61,tr(L"混合 Office 标签组…"),tabmenu::Glyph::stack);
+        populateVisualMenu(menu,visual,GetAncestor(owner,GA_ROOT),id);
         menu.separator();menu.add(menu.handle(),62,tr(L"退出混合标签组"),tabmenu::Glyph::external);
-        auto choice=menu.track(pt);if(choice==1)activate(id,owner);if(choice==5)close(id);if(choice==2)save(id);if(choice==20)renameDialog(GetAncestor(owner,GA_ROOT),id);if(choice==61&&mixed)mixed->choose(*this,owner,id,pt);if(choice==62&&mixed)mixed->leave(*this,id);return;
+        auto choice=menu.track(pt);if(choice==1)activate(id,owner);if(choice==5)close(id);if(choice==2)save(id);if(choice==20)renameDialog(GetAncestor(owner,GA_ROOT),id);if(choice==61&&mixed)mixed->choose(*this,owner,id,pt);if(choice==62&&mixed)mixed->leave(*this,id);
+        if(choice==tabmenu::sortGroupByNameId)sortTabsByName(id,owner);
+        visualMenuCommand(visual,owner,id,choice);
+        return;
     }
     UINT command = 0;
     {
         tabmenu::Menu menu(owner, host, darkMode(), language());
-        tabmenu::populate(menu, *v, language());
-        menu.separator();menu.add(menu.handle(),61,tr(L"混合 Office 标签组（实验）…"),tabmenu::Glyph::stack);
+        tabmenu::populate(menu, *v, language(), !v->independent&&tabViews(v->hwnd).size()>1);
+        menu.separator();menu.add(menu.handle(),61,tr(L"混合 Office 标签组…"),tabmenu::Glyph::stack);
+        populateVisualMenu(menu,visual,GetAncestor(owner,GA_ROOT),id);
         command = menu.track(pt);
     }
     if (!command || stopped) return;
     v = find(id);
     if (!v) return;
     if(command==61&&mixed){mixed->choose(*this,owner,id,pt);return;}
+    if(visualMenuCommand(visual,owner,id,command))return;
     if(command==1)activate(id);if(command==2)save(id);if(command==3)save(id,true);if(command==4)saveAll(v->hwnd);if(command==5)close(id);if(command==12)setIndependent(id,true);
     if(command>=6&&command<=9){std::vector<unsigned long long> ids;bool after=false;for(auto& x:tabViews(v->hwnd)){if(x->id==id){after=true;if(command==9)ids.push_back(x->id);continue;}if(command==6||command==9||(command==7&&!after)||(command==8&&after))ids.push_back(x->id);}batchClose(ids);}
     if(command==10){v->locked=!v->locked;redraw();}
     if(command==11&&!v->path.empty()&&v->path.find(L"://")==std::wstring::npos){std::wstring parent=v->path.substr(0,v->path.find_last_of(L"\\/"));ShellExecuteW(owner,L"open",parent.c_str(),nullptr,nullptr,SW_SHOWNORMAL);}
     if(command==13)newTabGroup(id);if(command==14)chooseGroup(owner,id);if(command==15)create(true,owner);
     if(command==20)renameDialog(GetAncestor(owner,GA_ROOT),id);
+    if(command==tabmenu::sortGroupByNameId)sortTabsByName(id,owner);
     if(command==17)recentMenu(owner,pt);if(command==18)resetFilePreferences(id);if(command==19)openManagement(owner);
 }
 void Session::options(HWND owner,POINT pt){
@@ -914,17 +1181,43 @@ void Session::options(HWND owner,POINT pt){
         cmd = menu.track(pt);
     }
     if (!cmd || stopped) return;
-    if(cmd==60)openManagement(owner);
-    if(cmd==61&&mixed){unsigned long long id=0;auto root=GetAncestor(owner,GA_ROOT);for(auto& v:views)if(v->hwnd==root)id=v->id;mixed->choose(*this,owner,id,pt);}
+    if (const int position = tabmenu::dockPositionForCommand(cmd); position >= 0) {
+        settings.position = position;
+        changed();
+        return;
+    }
+    if (cmd == tabmenu::managementCommand) {
+        openManagement(owner);
+        return;
+    }
+    if (cmd == tabmenu::sidebarEdgeRevealCommand) {
+        settings.sidebarEdgeReveal=!settings.sidebarEdgeReveal;
+        changed();
+        return;
+    }
+    if (cmd == tabmenu::mixedGroupCommand) {
+        if (mixed) {
+            auto root = GetAncestor(owner, GA_ROOT);
+            for (const auto& view : views) {
+                if (view->hwnd != root) continue;
+                const auto document = view->id;
+                mixed->choose(*this, owner, document, pt);
+                break;
+            }
+        }
+        return;
+    }
 
     if(cmd==1)toggleVisible();if(cmd==2)toggleGroup();if(cmd==4){settings.autoHide=!settings.autoHide;changed();}if(cmd==5){settings.doubleClose=!settings.doubleClose;changed();}
-    if(cmd==6||cmd==7){settings.position=cmd==6?1:3;changed();}if(cmd==8){restore();changed();}if(cmd==9)open();if(cmd==10)ShellExecuteW(owner,L"open",dataDir().c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+    if(cmd==8){restore(true);changed();}if(cmd==9)open();if(cmd==10)ShellExecuteW(owner,L"open",dataDir().c_str(),nullptr,nullptr,SW_SHOWNORMAL);
     if(cmd==12)widthDialog(GetAncestor(owner,GA_ROOT));if(cmd==13)showDiagnostics(GetAncestor(owner,GA_ROOT));if(cmd==14)exportDiagnostics(GetAncestor(owner,GA_ROOT));if(cmd==15)recover();if(cmd==16)create(true,owner);
     if(cmd>=20&&cmd<=22)setAppearance((int)cmd-20,settings.barStyle);
-    if(cmd==23||cmd==24)setAppearance(settings.accentPosition,cmd==23?1:0);
+    if(cmd==23)setAppearance(settings.accentPosition,1);
+    if(cmd==24||cmd==27){settings.grayPanel=cmd==27;setAppearance(settings.accentPosition,0);}
     if(cmd==25)colorDialog(GetAncestor(owner,GA_ROOT));if(cmd==26)setBarColor(L"");
     if(cmd>=30&&cmd<=33)setThemeMode((int)cmd-30);if(cmd>=40&&cmd<=42)setFrameCloseAction((int)cmd-40);
-    if(cmd>=50&&cmd<=52)setLanguage((int)cmd-50);
+    if(cmd>=tabmenu::languageCommand&&cmd<=tabmenu::languageCommand+i18n::languageCount)
+        setLanguage((int)(cmd-tabmenu::languageCommand));
     if(cmd==17)recentMenu(owner,pt);if(cmd==18)resetAllFilePreferences();
-    if(cmd==11)MessageBoxW(owner,tr(L"openOfficeTab 0.3.0\n永久免费 · MIT 开源\nWord / Excel / PowerPoint\n\n浏览器圆角标签 · 原生 Office 文档与保存流程\n拖动排序，中键关闭，右键更多操作。\n\n标签锁定仅防止标签栏误关，不替代 Office 文档保护。"),tr(L"关于 openOfficeTab"),MB_OK|MB_ICONINFORMATION);
+    if(cmd==11)MessageBoxW(owner,tr(L"openOfficeTab 0.4.0\n永久免费 · MIT 开源\nWord / Excel / PowerPoint\n\n浏览器圆角标签 · 原生 Office 文档与保存流程\n拖动排序，中键关闭，右键更多操作。\n\n标签锁定仅防止标签栏误关，不替代 Office 文档保护。"),tr(L"关于 openOfficeTab"),MB_OK|MB_ICONINFORMATION);
 }

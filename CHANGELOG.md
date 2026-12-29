@@ -1,5 +1,58 @@
 # 更新记录
 
+## 0.4.0
+
+### 可折叠标签组 / Collapsible tab groups
+
+- **拖动成组。** 把标签拖到另一张标签中央，停留到出现提示后松手。拖到边缘仍可调整位置。 / **Drag to group.** Pause over the middle of another tab and release when prompted. Drop at the edge to reorder.
+- **一键折叠，组内整理。** 点击组名折叠或展开，可在标签栏内重命名、改色、移动整个组，或在组中新建文档。四个停靠方向均支持。 / **Collapse and organize.** Click the group name to collapse or expand it. Rename in place, choose a color, move the group, or create a document inside it. All four tab bar positions are supported.
+- **混合分组与重开。** 在混合 Office 标签栏中，同一个视觉组可包含 Word、Excel 和 PowerPoint 文档。保存过的文档重新打开时会恢复分组，也可固定到功能区，或选择启动 Office 时打开。 / **Mix and reopen.** One visual group can contain Word, Excel and PowerPoint documents in a mixed Office tab bar. Saved files return to their groups when reopened. Pin groups to the ribbon or open them when Office starts.
+- **集中组内文件。** 同一 Office 应用的组可将已保存的文档集中到一个文件夹。默认复制并保留原件，也可确认后移动。 / **Collect group files.** Copy saved documents from a group in one Office app to one folder, keeping the originals by default. Moving requires confirmation.
+
+### 其他改进 / Other improvements
+
+- 重整管理中心的设置布局，在概览集中导入和导出，并将四个停靠方向归入「标签位置」。 / Reorganized the management center, moved settings import and export to Overview, and grouped the four docking directions under **Tab position**.
+- [版本说明 / Release notes](docs/release-notes-v0.4.0.md) · [验证记录 / Validation](docs/validation-v0.4.0.md)
+
+## 0.3.3
+
+- 文档列表支持按文件名搜索和键盘切换，可在管理中心配置打开搜索的快捷键。 / Search tabs by file name, switch with the keyboard, and assign a search shortcut in the management center.
+- 增高侧栏标签，并加宽收起侧栏的边缘触发区。 / Taller sidebar tabs and a wider edge reveal area for collapsed sidebars.
+- 统一文档下拉、标签右键和更多菜单的圆角、阴影与图标，并调整子菜单箭头对齐。 / Consistent rounded panels, shadows, and icons for tab menus, with aligned submenu arrows.
+- 混合 Office 标签组转为正式功能，可手动组合，也可设置打开文档时自动加入。 / Mixed Office groups are now a stable feature. Add documents manually or configure them to join automatically when opened.
+- [版本说明 / Release notes](docs/release-notes-v0.3.3.md)
+
+## 0.3.2
+
+- 新增左右侧栏、拖动调宽、边缘唤出和收起快捷键。 / Added left and right tab bars, drag resizing, optional edge reveal, and a collapse shortcut.
+- 管理中心集中管理标签设置并支持 JSON 导入和导出。 / Centralized tab settings and added JSON import and export.
+- 改善 Word 标签栏取色、功能区阴影和边线。 / Improved Word workspace color matching, ribbon shadow placement, and the tab separator.
+- [发布说明 / Release notes](docs/release-notes-v0.3.2.md)
+
+## 0.3.2-beta.1
+
+- 调整三款 Office 的活动标签强调线，并提供默认关闭的悬停效果。 / Updated the active-tab underline in all three Office apps and added optional hover emphasis.
+- Word 的默认融合标签栏在可可靠取色时匹配工作区底色。 / The default blended tab bar in Word matches the workspace background when it can be sampled reliably.
+- [发布说明 / Release notes](docs/release-notes-v0.3.2-beta.1.md)
+
+## 0.3.1
+
+- 界面支持十种语言，插件、安装器、管理中心和更新窗口共享语言设置。 / Ten interface languages share one preference across the add-in, installer, management center and updater.
+- 自定义标签组合键、两套独立标签栏配色、管理中心主题和加粗活动标签进入正式版。 / Custom tab shortcuts, two separate-panel palettes, management center theme and bold active tabs are now stable.
+
+## 0.3.1-beta.2
+
+- 独立标签栏新增灰栏白签配色，并同步两处预览。 / Added a gray bar with a white active tab in separate-panel mode and updated both previews. [#13](https://github.com/xlennart/openOfficeTab/issues/13)
+- 三项标签操作支持直接录入组合键，兼容原有键位。 / The three tab actions now accept custom key combinations and keep existing assignments. [#14](https://github.com/xlennart/openOfficeTab/issues/14)
+- 改进法语界面文案。 / Refined French UI copy. [PR #18](https://github.com/xlennart/openOfficeTab/pull/18)
+- [发布说明 / Release notes](docs/release-notes-v0.3.1-beta.2.md)
+
+## 0.3.1-beta.1
+
+- 新增法语、可配置标签快捷键、当前标签标题加粗与管理中心主题联动，修正独立面板预览配色。
+- Adds French, configurable tab shortcuts, active-tab title weight, management-center theme synchronization, and matching separate-panel preview colors.
+- [发布说明 / Release notes](docs/release-notes-v0.3.1-beta.1.md)
+
 ## 0.3.0 · 2026-12-03
 
 - 发布 0.3.0 正式版，纳入 Beta 系列的窗口内混合组（实验）、设置引导、精简菜单、功能区本地图标及多行密集标签。

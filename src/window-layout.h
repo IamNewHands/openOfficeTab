@@ -64,6 +64,28 @@ inline bool ribbonInitializing(HWND host){
     // force it open or change a user's preferred display mode.
     return check.initializing;
 }
+// Coordinates follow the visible Ribbon even when the native side pane is hidden.
+inline bool sidebarWorkArea(HWND host,int fallbackTop,RECT& client){
+    if(!GetClientRect(host,&client))return false;
+    RECT screen=client;MapWindowPoints(host,nullptr,(POINT*)&screen,2);
+    struct Ribbon {RECT root;LONG bottom=0;DWORD thread;};
+    Ribbon match{screen,0,GetWindowThreadProcessId(host,nullptr)};
+    EnumChildWindows(host,[](HWND child,LPARAM data)->BOOL{
+        auto& ribbon=*reinterpret_cast<Ribbon*>(data);
+        if(!IsWindowVisible(child)||GetWindowThreadProcessId(child,nullptr)!=ribbon.thread)return TRUE;
+        wchar_t name[32]{};GetClassNameW(child,name,_countof(name));
+        if(_wcsicmp(name,L"MsoCommandBar"))return TRUE;
+        RECT bounds{};
+        if(GetWindowRect(child,&bounds)&&bounds.top>=ribbon.root.top&&
+            bounds.bottom<=ribbon.root.top+(ribbon.root.bottom-ribbon.root.top)/2&&
+            bounds.right-bounds.left>=(ribbon.root.right-ribbon.root.left)*3/4)
+            ribbon.bottom=std::max(ribbon.bottom,bounds.bottom-ribbon.root.top);
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&match));
+    client.top=match.bottom>0?match.bottom:fallbackTop;
+    client.bottom-=MulDiv(24,dpi(host),96);
+    return client.top>=0&&client.bottom>client.top;
+}
 // Resolve the real horizontal CTP through our OLE ancestry. A small,
 // direct MsoWorkPane is Office's temporary parking host, not a tab strip.
 inline HWND paneFrame(HWND ole,HWND host){
@@ -90,12 +112,15 @@ inline bool parkedOle(HWND ole,HWND host){
 // previouslyOwned is reserved for a frame already mounted through a verified
 // ancestry and tracked by PaneChrome's WM_NCDESTROY hook. Never use it to adopt
 // a new frame. Parking may temporarily detach OLE while that frame still lives.
-inline bool reserveFrame(HWND frame,HWND ole,HWND host,bool previouslyOwned=false){
+inline bool reserveFrame(HWND frame,HWND ole,HWND host,bool previouslyOwned=false,bool sideDock=false){
     if(!frame||!ole||!host||!IsWindow(frame)||!IsWindow(ole)||frame==host||GetAncestor(frame,GA_ROOT)!=host)return false;
     wchar_t name[128]{};GetClassNameW(frame,name,128);if(_wcsicmp(name,L"MsoCommandBar"))return false;
     if(paneFrame(ole,host)!=frame&&!(previouslyOwned&&parkedOle(ole,host)))return false;
     PhysicalCoordinates context;RECT bounds{},client{};
-    return GetWindowRect(frame,&bounds)&&GetClientRect(host,&client)&&bounds.right-bounds.left>=(client.right-client.left)*3/4&&bounds.bottom>bounds.top&&bounds.bottom-bounds.top<=MulDiv(tablayout::rowHeight*(tablayout::maxRowsLimit+1),dpi(frame),96);
+    if(!GetWindowRect(frame,&bounds)||!GetClientRect(host,&client))return false;
+    const int width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+    if(sideDock)return width>0&&width<=MulDiv(tablayout::maxWidth+tablayout::rowHeight,dpi(frame),96)&&height>=MulDiv(tablayout::rowHeight*3,dpi(frame),96);
+    return width>=(client.right-client.left)*3/4&&height>0&&height<=MulDiv(tablayout::rowHeight*(tablayout::maxRowsLimit+1),dpi(frame),96);
 }
 inline bool seamBounds(const RECT& reserved,const RECT& ribbon,int scale,RECT& result){
     int edge=std::max(1,MulDiv(3,scale,96));

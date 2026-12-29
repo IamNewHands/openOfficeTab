@@ -24,7 +24,8 @@ std::shared_ptr<View> Client::remote(uint64_t key)const{
         bool shared=false;for(auto& a:snapshot)if(a.owner==owner&&a.group==m.group&&live(a))shared=true;
         if(!shared)return {};
         auto v=std::make_shared<View>();v->id=key;v->hwnd=window(m);v->title.assign(m.title,wcsnlen_s(m.title,256));
-        v->saved=m.saved!=0;v->locked=m.locked!=0;v->readOnly=true;v->mixedGroup=m.group;v->tabHost=(int)m.host;v->manualTabWidth=(int)m.width;return v;
+        v->saved=m.saved!=0;v->locked=m.locked!=0;v->readOnly=true;v->mixedGroup=m.group;v->tabHost=(int)m.host;v->manualTabWidth=(int)m.width;
+        v->visualKey=m.visualKey;return v;
     }
     return {};
 }
@@ -44,15 +45,26 @@ bool Client::request(Session& s,uint64_t id,Command command,HWND root){
     store.access([&](Ledger& state){normalize(state);auto target=find(state,id);if(target&&enqueue(state,source,id,command,GetTickCount64())){accepted=true;AllowSetForegroundWindow(target->pid);}});
     if(accepted){s.lastOperation=L"mixed.request.pending";s.lastError=E_PENDING;}return accepted;
 }
-bool Client::reorder(Session& s,uint64_t from,uint64_t to){
+bool Client::reorder(Session& s,uint64_t from,uint64_t to,int edge){
     if(from==to)return false;auto a=localKey(s,from),b=localKey(s,to);bool done=false;
     store.access([&](Ledger& state){auto first=find(state,a),last=find(state,b);if(!first||!last||!first->group||first->group!=last->group)return;
         bool ours=false;for(auto& m:state.members)if(m.owner==owner&&m.group==first->group)ours=true;if(!ours)return;
         std::vector<Member*> ordered;for(auto& m:state.members)if(m.key&&m.group==first->group)ordered.push_back(&m);
         std::sort(ordered.begin(),ordered.end(),[](auto x,auto y){return x->order<y->order;});
-        auto old=std::find(ordered.begin(),ordered.end(),first);ordered.erase(old);auto at=std::find(ordered.begin(),ordered.end(),last);ordered.insert(at,first);
+        auto old=std::find(ordered.begin(),ordered.end(),first);ordered.erase(old);auto at=std::find(ordered.begin(),ordered.end(),last);
+        if(edge>0&&at!=ordered.end())++at;
+        ordered.insert(at,first);
         uint64_t order=1;for(auto m:ordered)m->order=order++;done=true;
     });if(done)tick(s);return done;
+}
+void Client::sortByName(Session& s,HWND root,uint64_t group){
+    bool sorted=false;
+    store.access([&](Ledger& state){
+        for(auto& m:state.members)if(m.group==group&&m.owner==owner&&window(m)==root&&live(m)){
+            sortGroupByName(state,group);sorted=true;break;
+        }
+    });
+    if(sorted)tick(s);
 }
 void Client::tick(Session& s){
     if(ticking||!owner||!start||s.stopped||s.refreshing||s.executing||s.coordinatingWindows)return;
@@ -65,17 +77,24 @@ void Client::tick(Session& s){
             if(!exists){if(live(m))RemovePropW(window(m),windowProperty);m={};}}
         for(auto& v:s.views){
             v->tabHost=(int)s.host;DWORD pid=0;GetWindowThreadProcessId(v->hwnd,&pid);
-            if(!v->hwnd||v->id>=remoteBit||pid!=GetCurrentProcessId()||!IsWindowVisible(v->hwnd)||v->independent||!s.settings.visible)continue;
             Member* current=nullptr;for(auto& m:state.members)if(m.owner==owner&&m.view==v->id&&window(m)==v->hwnd)current=&m;
+            if(!v->hwnd||v->id>=remoteBit||pid!=GetCurrentProcessId()||!IsWindowVisible(v->hwnd)||v->independent||!s.settings.visible){
+                if(current){current->ready=0;current->autoEligible=0;}
+                continue;
+            }
             if(!current)for(auto& m:state.members)if(!m.key){auto key=next(state);if(!key)break;
                 if(!SetPropW(v->hwnd,windowProperty,(HANDLE)(UINT_PTR)(key&0x7fffffff)))break;
                 m={};m.key=key;m.owner=owner;m.start=start;m.pid=pid;m.view=v->id;m.window=(uint64_t)(UINT_PTR)v->hwnd;m.width=v->manualTabWidth;current=&m;break;}
             if(!current)continue;
+            v->autoMixedExcluded=v->autoMixedExcluded||current->autoExcluded;
+            current->autoEligible=s.settings.autoMixedGroup&&!v->autoMixedExcluded;
             current->host=(uint32_t)s.host;current->seen=now;current->ready=ready&&IsWindowEnabled(v->hwnd);current->saved=v->saved;current->locked=v->locked;
+            current->visualKey=v->visualKey;
             wcsncpy_s(current->title,v->title.c_str(),_TRUNCATE);
             if(current->command){commands.push_back(*current);current->command=None;current->request=0;}
         }
         normalize(state);
+        if(ready&&s.settings.autoMixedGroup)joinAutomatically(state,GetForegroundWindow(),now);
         HWND foreground=GetAncestor(GetForegroundWindow(),GA_ROOTOWNER);
         for(auto& m:state.members)if(m.group&&!m.minimized&&window(m)==foreground&&live(m)){
             auto key=m.key,group=m.group;for(auto& n:state.members)if(n.group==group)n.selected=key;break;
@@ -144,7 +163,7 @@ void Client::leave(Session& s,uint64_t id){
     auto key=localKey(s,id);
     store.access([&](Ledger& state){auto m=find(state,key);if(!m||!m->group)return;
         bool belongs=false;for(auto& own:state.members)if(own.owner==owner&&own.group==m->group)belongs=true;
-        if(belongs){m->group=0;m->command=None;normalize(state);}
+        if(belongs){m->group=0;m->command=None;m->autoExcluded=1;normalize(state);}
     });tick(s);
 }
 void Client::stop(Session& s){
@@ -203,7 +222,7 @@ void Client::choose(Session& s,HWND ownerWindow,uint64_t id,POINT point){
         menu.separator();menu.add(menu.handle(),1000,s.tr(L"退出混合标签组"),tabmenu::Glyph::external,contains(GetAncestor(ownerWindow,GA_ROOT)));
         command=menu.track(point);
     }
-    if(command==1000)store.access([&](Ledger& state){auto m=find(state,source);if(m&&m->owner==this->owner){m->group=0;m->command=None;}normalize(state);});
+    if(command==1000){leave(s,id);return;}
     else if(command&&command<=choices.size())store.access([&](Ledger& state){normalize(state);join(state,source,choices[command-1].key,GetTickCount64());});
     tick(s);
 }

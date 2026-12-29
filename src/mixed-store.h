@@ -1,15 +1,17 @@
 #pragma once
 #include "com.h"
+#include "tab-order.h"
+#include "visual-groups.h"
 #include <sddl.h>
 #include <cstdint>
 
 // A volatile, logon- and integrity-scoped ledger. No COM objects, process-local
 // pointers, file paths, credentials, or persistent workspace data cross it.
 namespace mixedoffice {
-constexpr uint32_t capacity=96, protocol=3;
+constexpr uint32_t capacity=96, protocol=5;
 // Preserve the existing signed 32-bit Automation argument contract.
 constexpr uint64_t remoteBit=uint64_t{1}<<30;
-constexpr wchar_t windowProperty[]=L"openOfficeTab.Mixed.v1";
+constexpr wchar_t windowProperty[]=L"openOfficeTab.Mixed.v5";
 enum Command:uint32_t {None,Activate,Close};
 #pragma pack(push,8)
 struct Member {
@@ -17,12 +19,14 @@ struct Member {
     uint64_t request=0,requestSource=0,requestTime=0;
     uint64_t selected=0;
     uint32_t pid=0,host=0,ready=0,saved=1,locked=0,command=0,width=0,minimized=0;
+    uint32_t autoEligible=0,autoExcluded=0;
+    visualgroups::DocumentKey visualKey{};
     wchar_t title[256]{};
 };
-struct Ledger {uint32_t version=0,bytes=0,poison=0,reserved=0;uint64_t serial=0;Member members[capacity]{};};
+struct Ledger {uint32_t version=0,bytes=0,poison=0,reserved=0;uint64_t serial=0,automaticGroup=0;Member members[capacity]{};};
 #pragma pack(pop)
-static_assert(sizeof(Member)==640,"Mixed Office IPC layout must match x86/x64");
-static_assert(sizeof(Ledger)==61464,"Mixed Office IPC layout must match x86/x64");
+static_assert(sizeof(Member)==664,"Mixed Office IPC layout must match x86/x64");
+static_assert(sizeof(Ledger)==63776,"Mixed Office IPC layout must match x86/x64");
 inline HWND window(const Member& m){return (HWND)(UINT_PTR)m.window;}
 inline bool live(const Member& m){
     if(!m.key||!m.pid||!m.window||m.window>UINT32_MAX||m.host>2||!(m.key&remoteBit))return false;
@@ -35,6 +39,48 @@ inline uint64_t next(Ledger& state){return state.serial<0x3ffffffe?remoteBit|++s
 inline void normalize(Ledger& state){
     for(auto& m:state.members)if(m.key&&!live(m))m={};
     for(auto& m:state.members)if(m.group){unsigned count=0;bool selected=false;uint64_t first=0;for(auto& n:state.members)if(n.key&&n.group==m.group){++count;if(!first)first=n.key;if(n.key==m.selected)selected=true;}if(count<2){m.group=0;m.selected=0;}else if(!selected)m.selected=first;}
+    if(state.automaticGroup&&std::none_of(std::begin(state.members),std::end(state.members),
+        [&](const Member& m){return m.group==state.automaticGroup;}))state.automaticGroup=0;
+}
+inline void joinAutomatically(Ledger& state,HWND foreground,uint64_t now){
+    const auto group=state.automaticGroup;
+    Member* selected=nullptr;
+    bool existingGroupReady=false;
+    uint64_t lastOrder=0;
+    unsigned hosts=0;
+    Member* pending[capacity];
+    unsigned pendingCount=0;
+    for(auto& member:state.members){
+        if(group&&member.group==group){
+            lastOrder=std::max(lastOrder,member.order);
+            existingGroupReady=existingGroupReady||(!member.minimized&&available(member,now));
+        }
+        if(!member.autoEligible||member.autoExcluded||(member.group&&member.group!=group)||
+            member.minimized||!available(member,now)||IsIconic(window(member)))continue;
+        if(window(member)==foreground)selected=&member;
+        if(!member.group){pending[pendingCount++]=&member;hosts|=1u<<member.host;}
+    }
+    if(!selected||!pendingCount||(group&&!existingGroupReady)||(!group&&!(hosts&(hosts-1))))return;
+    const auto destination=group?group:next(state);
+    if(!destination)return;
+    state.automaticGroup=destination;
+    for(unsigned i=0;i<pendingCount;++i){
+        auto member=pending[i];
+        member->group=destination;
+        member->order=++lastOrder;
+    }
+    for(auto& member:state.members)if(member.group==destination)member.selected=selected->key;
+}
+inline void sortGroupByName(Ledger& state, uint64_t group){
+    std::vector<Member*> ordered;
+    for(auto& m:state.members)if(m.group==group&&live(m))ordered.push_back(&m);
+    std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->order<b->order;});
+    std::stable_sort(ordered.begin(),ordered.end(),[](auto a,auto b){
+        return taborder::fileNameLess({a->title,wcsnlen_s(a->title,_countof(a->title))},
+            {b->title,wcsnlen_s(b->title,_countof(b->title))});
+    });
+    uint64_t order=1;
+    for(auto m:ordered)m->order=order++;
 }
 inline bool join(Ledger& state,uint64_t source,uint64_t target,uint64_t now){
     auto a=find(state,source),b=find(state,target);
@@ -42,6 +88,7 @@ inline bool join(Ledger& state,uint64_t source,uint64_t target,uint64_t now){
     if(a->group&&a->group==b->group)return true;
     auto old=a->group;
     auto group=b->group?b->group:next(state);if(!group)return false;
+    if(!b->group&&old&&state.automaticGroup==old)state.automaticGroup=group;
     b->group=group;if(!b->order)b->order=b->key;
     uint64_t last=0;for(auto& m:state.members)if(m.group==group)last=std::max(last,m.order);
     auto selected=b->selected?b->selected:b->key;
@@ -70,7 +117,7 @@ public:
         BYTE integrity[256]{};DWORD size=sizeof(integrity);DWORD level=0;
         if(GetTokenInformation(token,TokenIntegrityLevel,integrity,size,&size)){auto sid=((TOKEN_MANDATORY_LABEL*)integrity)->Label.Sid;level=*GetSidSubAuthority(sid,*GetSidSubAuthorityCount(sid)-1);}
         CloseHandle(token);if(logon.empty()||!level||suffix.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::wstring::npos)return;
-        auto name=L"Local\\openOfficeTab.Mixed.v3."+logon+L"."+std::to_wstring(level)+suffix;
+        auto name=L"Local\\openOfficeTab.Mixed.v5."+logon+L"."+std::to_wstring(level)+suffix;
         PSECURITY_DESCRIPTOR descriptor=nullptr;auto acl=L"D:P(A;;GA;;;SY)(A;;GA;;;"+logon+L")";
         if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(),SDDL_REVISION_1,&descriptor,nullptr))return;
         SECURITY_ATTRIBUTES security{sizeof(security),descriptor,FALSE};

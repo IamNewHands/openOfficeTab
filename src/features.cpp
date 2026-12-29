@@ -1,5 +1,6 @@
 #include "model.h"
 #include <wincrypt.h>
+#include <set>
 
 namespace {
 // File identity at the module's loaded path, cached outside input callbacks.
@@ -22,6 +23,8 @@ const std::wstring& moduleSha256(){
 }
 #include "appearance-dialog.h"
 #include "rename-dialog.h"
+#include "tab-search.h"
+#include "excel-input.h"
 
 namespace {
 bool ownedWindow(HWND window){DWORD pid=0;GetWindowThreadProcessId(window,&pid);return window&&IsWindow(window)&&pid==GetCurrentProcessId();}
@@ -99,15 +102,84 @@ void Session::renameDialog(HWND owner,unsigned long long id){
         message=L"已切换到新文件，原文件仍保留在原路径。";
     MessageBoxW(messageOwner,tr(message),tr(L"重命名文件"),MB_OK|MB_ICONINFORMATION);
 }
+bool Session::searchTabs(HWND owner) {
+    if (stopped || executing || refreshing || frameDialogActive || !ownedWindow(owner) ||
+        !IsWindowEnabled(owner) || (host == Host::Excel && excelinput::mode(owner) != 0)) return false;
+    if (tabSearch) {
+        const bool sameOwner = tabSearch->owner == owner;
+        closeTabSearch();
+        if (sameOwner) return true;
+    }
+    windowlayout::PhysicalCoordinates coordinates;
+    RECT button{}, bar{};
+    for (const auto& pane : panes) {
+        const auto view = find(pane.viewId);
+        if (view && view->hwnd == owner && pane.control && pane.control->DocumentListAnchor(button, bar)) break;
+    }
+    if (IsRectEmpty(&button)) {
+        if (!GetClientRect(owner, &bar)) return false;
+        MapWindowPoints(owner, nullptr, reinterpret_cast<POINT*>(&bar), 2);
+        const int inset = MulDiv(12, dpi(owner), 96);
+        const LONG x = settings.position == 2 ? bar.right - inset : bar.left + inset;
+        const LONG y = settings.position == 3 ? bar.bottom - inset : bar.top + inset;
+        button = {x, y, x + 1, y + 1};
+        bar = button;
+    }
+    auto choice = std::make_shared<tabsearch::Popup>(*this, owner, button, bar, settings.position);
+    choice->initial = displayedTabId(owner);
+    auto group = tabViews(owner);
+    std::set<unsigned long long> seen;
+    auto append = [&](const std::shared_ptr<View>& view) {
+        if (!seen.insert(view->id).second) return;
+        const auto separator = view->path.find_last_of(L"\\/");
+        choice->entries.push_back({view->id, view->title, view->path.empty() ? view->title : documentrename::leaf(view->path),
+            separator == std::wstring::npos ? L"" : view->path.substr(0, separator + 1), view->saved});
+    };
+    for (const auto& view : group) append(view);
+    for (const auto& view : views) if (!view->independent) append(view);
+    if (choice->entries.empty()) return false;
+    tabsearch::markDuplicates(choice->entries);
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
+    if (!InitCommonControlsEx(&controls) || !tabsearch::registerWindowClass()) return false;
+    tabsearch::Template data;
+    tabSearch = choice;
+    const auto popup = CreateDialogIndirectParamW(module, &data.dialog, owner, tabsearch::dialogProc,
+        reinterpret_cast<LPARAM>(choice.get()));
+    if (!popup || choice->window != popup) {
+        if (tabSearch == choice) tabSearch.reset();
+        return false;
+    }
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetFocus(GetDlgItem(popup, tabsearch::queryId));
+    return true;
+}
+HWND Session::tabSearchWindow()const{
+    return tabSearch ? tabSearch->window : nullptr;
+}
+bool Session::queueTabSearchEnter(HWND control) {
+    // Excel can consume Enter in its message loop before the search edit sees it.
+    // Dispatch the selection after the hook returns, and leave IME Enter alone.
+    const auto popup = tabSearchWindow();
+    if (host != Host::Excel || !popup || tabSearch->composing || GetForegroundWindow() != popup ||
+        GetFocus() != control || GetParent(control) != popup) return false;
+    const auto id = GetDlgCtrlID(control);
+    return (id == tabsearch::queryId || id == tabsearch::resultsId) &&
+        PostMessageW(popup, tabsearch::acceptKeyMessage, reinterpret_cast<WPARAM>(control), 0) != FALSE;
+}
+void Session::closeTabSearch(){
+    if (const auto window = tabSearchWindow()) DestroyWindow(window);
+}
 void Session::widthDialog(HWND owner){
     auto keep = shared_from_this();
-    appearanceui::WidthChoice choice{settings.tabWidth, settings.widthMode, {language(), host, darkMode()}};
+    const bool sidebar=tablayout::sideDock(settings.position);
+    appearanceui::WidthChoice choice{sidebar?settings.sidebarWidth:settings.tabWidth, settings.widthMode, {language(), host, darkMode()}};
+    choice.sidebar=sidebar;
     choice.wrap = settings.wrapTabs;
     int initialWidth=choice.width,initialMode=choice.mode;bool initialWrap=choice.wrap;
     appearanceui::Template data;
     if (DialogBoxIndirectParamW(module, &data.dialog, owner, appearanceui::widthProc, (LPARAM)&choice) == IDOK) {
         settings.synchronize();
-        if(choice.width!=initialWidth)settings.tabWidth=choice.width;
+        if(choice.width!=initialWidth)(sidebar?settings.sidebarWidth:settings.tabWidth)=choice.width;
         if(choice.mode!=initialMode)settings.widthMode=choice.mode;
         if(choice.wrap!=initialWrap)settings.wrapTabs=choice.wrap;
         changed();
@@ -153,10 +225,10 @@ std::wstring Session::diagnostics()const{
     size_t independent=0,mounted=0,visible=0;std::map<unsigned,int> groups;
     for(auto& v:views){if(v->independent)independent++;else groups[v->groupId]++;}
     for(auto& p:panes){HWND h=p.control?p.control->NativeWindow():nullptr;if(h&&IsWindow(h))mounted++;if(h&&IsWindowVisible(h))visible++;}
-    return L"{\"version\":\"0.3.0\",\"host\":"+json(hostLabel(host))+L",\"officeVersion\":"+json(version)+L",\"architecture\":\""+(sizeof(void*)==8?std::wstring(L"x64"):std::wstring(L"x86"))+L"\",\"connected\":"+(stopped?L"false":L"true")+L",\"loadBehavior\":"+std::to_wstring(registration)+L",\"registrationReadable\":"+(status==ERROR_SUCCESS?L"true":L"false")+L",\"eventsConnected\":"+(cookie?L"true":L"false")+L",\"paneFactoryAvailable\":"+(factory?L"true":L"false")+L",\"viewCount\":"+std::to_wstring(views.size())+L",\"groupCount\":"+std::to_wstring(groups.size())+L",\"independentCount\":"+std::to_wstring(independent)+L",\"paneCount\":"+std::to_wstring(panes.size())+L",\"mountedCount\":"+std::to_wstring(mounted)+L",\"visiblePaneCount\":"+std::to_wstring(visible)+L",\"visibleSetting\":"+(settings.visible?L"true":L"false")+L",\"autoHide\":"+(settings.autoHide?L"true":L"false")+L",\"tabWidth\":"+std::to_wstring(settings.tabWidth)+L",\"widthMode\":"+std::to_wstring(settings.widthMode)+L",\"accentPosition\":"+std::to_wstring(settings.accentPosition)+L",\"barStyle\":"+std::to_wstring(settings.barStyle)+L",\"barColor\":"+json(tabcolor::format(settings.barColor))+L",\"customBarColor\":"+(settings.customBarColor?L"true":L"false")+L",\"singleTaskbarSetting\":"+(settings.group?L"true":L"false")+L",\"languageSetting\":"+std::to_wstring(settings.language)+L",\"language\":"+json(language()==1?L"zh-CN":L"en")+L",\"themeMode\":"+std::to_wstring(settings.themeMode)+L",\"frameCloseAction\":"+std::to_wstring(settings.frameCloseAction)+L",\"observedRootCount\":"+std::to_wstring(rootObservers.size())+L",\"windowCoordination\":true,\"dark\":"+(darkMode()?L"true":L"false")+L",\"barBackground\":"+json(tabcolor::format((darkMode()&&settings.barStyle==1?surroundColor():tabcolor::background(darkMode(),settings.barStyle==1,settings.barColor,settings.customBarColor))))+L",\"surroundBackground\":"+json(tabcolor::format(surroundColor()))+L",\"settingsLiveSync\":true,\"settingsWritePending\":"+(settings.savePending?L"true":L"false")+L",\"recentlyClosedCount\":"+std::to_wstring(recentlyClosed().size())+L",\"closePending\":"+(pendingCloseId?L"true":L"false")+L",\"refreshFailures\":"+std::to_wstring(failures)+L",\"lastOperation\":"+json(lastOperation)+L",\"lastError\":"+json(hex(lastError))+L",\"inputTraceAvailable\":"+(inputTraceAvailable()?L"true":L"false")+L",\"moduleSha256\":"+json(moduleSha256())+L",\"moduleHashReadable\":"+(!moduleSha256().empty()?L"true":L"false")+L",\"logSchema\":1,\"droppedLogRecords\":"+std::to_wstring(runtimelog::recorder().lost())+L",\"privacy\":\"No document names, paths, content, account names or legacy raw logs\"}";
+    return L"{\"version\":\"0.4.0\",\"host\":"+json(hostLabel(host))+L",\"officeVersion\":"+json(version)+L",\"architecture\":\""+(sizeof(void*)==8?std::wstring(L"x64"):std::wstring(L"x86"))+L"\",\"connected\":"+(stopped?L"false":L"true")+L",\"loadBehavior\":"+std::to_wstring(registration)+L",\"registrationReadable\":"+(status==ERROR_SUCCESS?L"true":L"false")+L",\"eventsConnected\":"+(cookie?L"true":L"false")+L",\"paneFactoryAvailable\":"+(factory?L"true":L"false")+L",\"viewCount\":"+std::to_wstring(views.size())+L",\"groupCount\":"+std::to_wstring(groups.size())+L",\"independentCount\":"+std::to_wstring(independent)+L",\"paneCount\":"+std::to_wstring(panes.size())+L",\"mountedCount\":"+std::to_wstring(mounted)+L",\"visiblePaneCount\":"+std::to_wstring(visible)+L",\"visibleSetting\":"+(settings.visible?L"true":L"false")+L",\"autoHide\":"+(settings.autoHide?L"true":L"false")+L",\"tabWidth\":"+std::to_wstring(settings.tabWidth)+L",\"widthMode\":"+std::to_wstring(settings.widthMode)+L",\"accentPosition\":"+std::to_wstring(settings.accentPosition)+L",\"barStyle\":"+std::to_wstring(settings.barStyle)+L",\"barColor\":"+json(tabcolor::format(settings.barColor))+L",\"customBarColor\":"+(settings.customBarColor?L"true":L"false")+L",\"singleTaskbarSetting\":"+(settings.group?L"true":L"false")+L",\"languageSetting\":"+std::to_wstring(settings.language)+L",\"language\":"+json(i18n::locale(language()))+L",\"themeMode\":"+std::to_wstring(settings.themeMode)+L",\"frameCloseAction\":"+std::to_wstring(settings.frameCloseAction)+L",\"observedRootCount\":"+std::to_wstring(rootObservers.size())+L",\"windowCoordination\":true,\"dark\":"+(darkMode()?L"true":L"false")+L",\"barBackground\":"+json(tabcolor::format(barBackground()))+L",\"surroundBackground\":"+json(tabcolor::format(surroundColor()))+L",\"settingsLiveSync\":true,\"settingsWritePending\":"+(settings.savePending?L"true":L"false")+L",\"recentlyClosedCount\":"+std::to_wstring(recentlyClosed().size())+L",\"closePending\":"+(pendingCloseId?L"true":L"false")+L",\"refreshFailures\":"+std::to_wstring(failures)+L",\"lastOperation\":"+json(lastOperation)+L",\"lastError\":"+json(hex(lastError))+L",\"inputTraceAvailable\":"+(inputTraceAvailable()?L"true":L"false")+L",\"moduleSha256\":"+json(moduleSha256())+L",\"moduleHashReadable\":"+(!moduleSha256().empty()?L"true":L"false")+L",\"logSchema\":1,\"droppedLogRecords\":"+std::to_wstring(runtimelog::recorder().lost())+L",\"privacy\":\"No document names, paths, content, account names or legacy raw logs\"}";
 }
 void Session::showDiagnostics(HWND owner){
-    auto keep=shared_from_this();std::wstring advice=L"openOfficeTab 0.3.0\n\n";
+    auto keep=shared_from_this();std::wstring advice=L"openOfficeTab 0.4.0\n\n";
     if(!factory)advice+=tr(L"Office 尚未提供标签窗格工厂。请保存后重开 Office，或在安装器中检查和修复注册。\n");
     if(!settings.visible)advice+=tr(L"标签栏当前被隐藏，可使用“恢复标签栏与窗口”。\n");
     if(settings.autoHide)advice+=tr(L"已启用单标签自动隐藏。\n");

@@ -47,8 +47,11 @@ public:
     HWND STDMETHODCALLTYPE NativeWindow()override{return display;}
     HWND STDMETHODCALLTYPE OleWindow()override{return nullptr;}
     bool STDMETHODCALLTYPE Mount(HWND)override{return true;}
+    bool STDMETHODCALLTYPE MountSidebarOverlay(bool,bool)override{return false;}
+    void STDMETHODCALLTYPE HideSidebarOverlay(bool)override{}
     void STDMETHODCALLTYPE Unmount()override{}
     HWND STDMETHODCALLTYPE SeamWindow()override{return nullptr;}
+    bool STDMETHODCALLTYPE DocumentListAnchor(RECT&,RECT&)override{return false;}
 };
 Ptr<Dispatch> dispatch(){return Ptr<Dispatch>(new Dispatch(),false);}
 std::shared_ptr<View> view(unsigned long long id,HWND root,IDispatch* window,IDispatch* document){
@@ -79,7 +82,7 @@ void test(Host host){
     s->setActiveView(2);assert(s->activeTabId(a)==2&&s->displayedTabId(a)==1&&s->displayedTabId(b)==2);
     Ptr<Tabs> tabs(new Tabs(),false);HDC dc=CreateCompatibleDC(nullptr);BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=720;info.bmiHeader.biHeight=-40;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
     void* bits=nullptr;HBITMAP image=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);auto old=SelectObject(dc,image);
-    COLORREF accent=host==Host::Word?RGB(35,91,180):RGB(196,59,28);
+    COLORREF accent=host==Host::Word?RGB(22,81,170):RGB(177,55,25);
     auto accents=[&](int left){int n=0;for(int y=0;y<10;y++)for(int x=left;x<left+50;x++)if(GetPixel(dc,x,y)==accent)n++;return n;};
     tabs->Bind(s.get(),a);tabs->paint(dc,RECT{0,0,720,40});GdiFlush();assert(accents(40)>30&&accents(160)==0);
     tabs->Bind(s.get(),b);tabs->paint(dc,RECT{0,0,720,40});GdiFlush();assert(accents(40)==0&&accents(160)>30);
@@ -136,4 +139,28 @@ void test(Host host){
     assert(s->refresh()&&s->views.empty()&&s->activeId==0&&s->failures==0);
     s->stop();s.reset();DestroyWindow(a);DestroyWindow(b);
 }
-int main(){CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);module=GetModuleHandleW(nullptr);test(Host::Word);test(Host::PowerPoint);CoUninitialize();std::cout<<"Word/PPT native content, COM selection, rendered highlight, unchanged-slot reconciliation, reentrant handover, modal guards and unknown-state snapshots passed.\n";}
+void testFileNameSort(){
+    auto app=dispatch();app->properties[L"Name"]=Var(std::wstring(L"Word"));
+    auto session=std::make_shared<Session>(app.get(),L"tab-sort-test");
+    auto add=[&](unsigned long long id,unsigned group,const wchar_t* title,bool independent=false){
+        auto v=std::make_shared<View>();v->id=id;v->groupId=group;v->title=title;v->independent=independent;
+        session->views.push_back(v);
+    };
+    add(1,2,L"Series 10 part 1.docx");
+    add(2,1,L"Series 10.docx");
+    add(3,2,L"Series 2 part 10.docx");
+    add(4,2,L"Series 1 part 1.docx",true);
+    add(5,2,L"Series 2 part 2.docx:2");
+    add(6,2,L"series 2 part 2.docx:1");
+    add(7,1,L"Series 2.docx");
+    session->setActiveView(3);
+    auto ids=[&]{std::vector<unsigned long long> result;for(auto& v:session->views)result.push_back(v->id);return result;};
+    session->sortTabsByName(4);
+    assert((ids()==std::vector<unsigned long long>{1,2,3,4,5,6,7}));
+    session->sortTabsByName(1);
+    assert((ids()==std::vector<unsigned long long>{5,2,6,4,3,1,7}));
+    assert(session->activeId==3&&session->activeTabId()==3);
+    session->reorder(6,5);
+    assert((ids()==std::vector<unsigned long long>{6,5,2,4,3,1,7}));
+}
+int main(){CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);module=GetModuleHandleW(nullptr);test(Host::Word);test(Host::PowerPoint);testFileNameSort();CoUninitialize();std::cout<<"Word/PPT native content, COM selection, rendered highlight, unchanged-slot reconciliation, reentrant handover, modal guards, unknown-state snapshots and group file-name sorting passed.\n";}
